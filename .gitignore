@@ -1,0 +1,32 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---------- PyInstaller 构建产物 ----------
+build/
+dist/
+*.spec.bak
+
+# ---------- 可执行文件与安装包（走 GitHub Releases 分发） ----------
+*.exe
+*.msi
+*.msix
+*.msi.tmp
+*.pdb
+
+# ---------- 日志与临时文件 ----------
+*.log
+*.tmp
+*.bak
+error_log.txt
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
