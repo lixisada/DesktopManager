@@ -7,7 +7,7 @@
 
 APP_ID = "DesktopManager"
 APP_NAME = "桌面管家"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 
 # 更新源：安装包托管在 GitHub Releases。
 # 仓库地址形如 "owner/repo"，留空表示尚未配置（客户端会提示“未配置更新源”）。

@@ -205,6 +205,41 @@ def default_install_dir():
     return os.path.join(base, "Programs", APP_ID)
 
 
+def normalize_install_dir(text):
+    """规范化用户输入的安装目录（支持环境变量、~ 与引号）。"""
+    value = os.path.expanduser(os.path.expandvars(str(text or "").strip().strip('"')))
+    if not value:
+        raise ValueError("请填写安装目录")
+    return os.path.abspath(value)
+
+
+def validate_install_dir(target):
+    """校验安装目录是否安全可用；合法返回空字符串。"""
+    target = os.path.abspath(target)
+    _drive, tail = os.path.splitdrive(target)
+    if not tail.strip("\\/"):
+        return "不能直接安装到磁盘根目录，请选择子目录"
+    win = (os.environ.get("SystemRoot") or r"C:\Windows").rstrip("\\/").lower()
+    low = target.rstrip("\\/").lower()
+    for forbidden in (win, os.path.join(win, "system32"),
+                      os.path.join(win, "syswow64")):
+        if low == forbidden or low.startswith(forbidden + "\\"):
+            return "不能安装到系统目录，请选择其他路径"
+    if os.path.exists(target):
+        if not os.path.isdir(target):
+            return "目标路径不是文件夹，请重新选择"
+        try:
+            items = os.listdir(target)
+        except OSError as e:
+            return "无法访问安装目录：%s" % e
+        looks_ours = (os.path.isfile(os.path.join(target, MAIN_EXE))
+                      or os.path.isfile(os.path.join(target,
+                                                     "install_info.json")))
+        if items and not looks_ours:
+            return "目标目录不是空目录，也不是桌面管家安装目录，请选择其他路径"
+    return ""
+
+
 def _list_pids(image_name):
     try:
         out = subprocess.run(
@@ -296,11 +331,28 @@ def is_dir_writable(path):
         return False
 
 
-def elevate():
+def elevate(dir_path=None):
     """当前目录不可写时以管理员身份重新启动自身。"""
     try:
-        params = subprocess.list2cmdline(sys.argv[1:])
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable,
+        argv = list(sys.argv[1:])
+        if dir_path:
+            out = []
+            i = 0
+            while i < len(argv):
+                if argv[i] == "--dir":
+                    i += 2
+                    continue
+                if argv[i].startswith("--dir="):
+                    i += 1
+                    continue
+                out.append(argv[i])
+                i += 1
+            argv = out + ["--dir", os.path.abspath(dir_path)]
+        exe = sys.executable
+        if not getattr(sys, "frozen", False):
+            argv = [os.path.abspath(sys.argv[0])] + argv
+        params = subprocess.list2cmdline(argv)
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe,
                                                  params, None, 1)
         return rc > 32
     except Exception:
@@ -454,6 +506,9 @@ class Installer:
 
         if not os.path.isfile(self.zip_path):
             return self._fail("安装包数据缺失（payload.zip 不存在）")
+        dir_err = validate_install_dir(target)
+        if dir_err:
+            return self._fail(dir_err + "：\n%s" % target)
         if not is_dir_writable(target) or not is_dir_writable(os.path.dirname(target)):
             return self._fail("没有权限写入安装目录：\n%s" % target)
 
@@ -722,21 +777,50 @@ class Installer:
 class InstallerUI:
     def __init__(self, installer):
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import ttk, filedialog, messagebox
         self.tk = tk
+        self.filedialog = filedialog
+        self.messagebox = messagebox
         self.installer = installer
         self.root = tk.Tk()
         self.root.title("%s %s 安装程序" % (APP_NAME, installer.version))
         self.root.resizable(False, False)
-        self.root.geometry("480x210")
         self.root.configure(bg="#0f0f0f")
 
         tk.Label(self.root, text="%s  %s" % (APP_NAME, installer.version),
                  fg="#ededed", bg="#0f0f0f",
-                 font=("Microsoft YaHei UI", 14, "bold")).pack(pady=(22, 4))
-        self.status = tk.Label(self.root, text="准备安装…", fg="#9a9a9a",
-                               bg="#0f0f0f", font=("Microsoft YaHei UI", 9))
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(pady=(18, 4))
+        self.status = tk.Label(self.root, text="请确认安装目录后点击安装", fg="#9a9a9a",
+                               bg="#0f0f0f", wraplength=500,
+                               font=("Microsoft YaHei UI", 9))
         self.status.pack()
+
+        dir_row = tk.Frame(self.root, bg="#0f0f0f")
+        dir_row.pack(fill="x", padx=28, pady=(12, 4))
+        tk.Label(dir_row, text="安装目录", fg="#c8c8c8", bg="#0f0f0f",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.dir_var = tk.StringVar(value=installer.target)
+        self.entry = tk.Entry(dir_row, textvariable=self.dir_var,
+                              bg="#141414", fg="#ededed", insertbackground="#ededed",
+                              relief="flat", highlightthickness=1,
+                              highlightbackground="#303030",
+                              highlightcolor="#E2231A",
+                              font=("Microsoft YaHei UI", 9))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=4)
+        self.entry.bind("<Return>", lambda _e: self._begin_install())
+        self.btn_browse = tk.Button(dir_row, text="浏览…", command=self._browse,
+                                    bg="#1c1c1c", fg="#ededed",
+                                    activebackground="#2a2a2a", activeforeground="#ffffff",
+                                    relief="flat", padx=10, cursor="hand2",
+                                    font=("Microsoft YaHei UI", 9))
+        self.btn_browse.pack(side="left")
+
+        self.hint = tk.Label(self.root,
+                             text="「浏览…」可自定义安装位置；覆盖升级会保留个人配置",
+                             fg="#6a6a6a", bg="#0f0f0f", wraplength=500,
+                             font=("Microsoft YaHei UI", 8))
+        self.hint.pack()
+
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -746,23 +830,90 @@ class InstallerUI:
                         background="#E2231A", bordercolor="#1c1c1c",
                         lightcolor="#E2231A", darkcolor="#E2231A")
         self.bar = ttk.Progressbar(self.root, style="dm.Horizontal.TProgressbar",
-                                   orient="horizontal", length=400,
+                                   orient="horizontal", length=500,
                                    mode="determinate", maximum=100)
-        self.bar.pack(pady=14)
-        self.hint = tk.Label(self.root, text="安装目录：%s" % installer.target,
-                             fg="#6a6a6a", bg="#0f0f0f", wraplength=430,
-                             font=("Microsoft YaHei UI", 8))
-        self.hint.pack()
+        self.bar.pack(pady=(12, 8))
+
+        btns = tk.Frame(self.root, bg="#0f0f0f")
+        btns.pack(pady=(0, 10))
+        self.btn_cancel = tk.Button(btns, text="取消", command=self._cancel,
+                                    bg="#1c1c1c", fg="#ededed",
+                                    activebackground="#2a2a2a", activeforeground="#ffffff",
+                                    relief="flat", width=10, cursor="hand2",
+                                    font=("Microsoft YaHei UI", 9))
+        self.btn_cancel.pack(side="left", padx=6)
+        self.btn_install = tk.Button(btns, text="安装", command=self._begin_install,
+                                     bg="#E2231A", fg="#ffffff",
+                                     activebackground="#ff3b30", activeforeground="#ffffff",
+                                     relief="flat", width=12, cursor="hand2",
+                                     font=("Microsoft YaHei UI", 9, "bold"))
+        self.btn_install.pack(side="left", padx=6)
+
         self.queue = queue.Queue()
         self.done = False
-        self.rc = 1
-        self.root.protocol("WM_DELETE_WINDOW", lambda: None)
-        self.root.after(120, self._start)
-        self.root.after(60, self._poll)
+        self._started = False
+        self.rc = 2
+        self.root.update_idletasks()
+        self.root.geometry("%dx%d" % (max(560, self.root.winfo_reqwidth()),
+                                      max(300, self.root.winfo_reqheight() + 12)))
+        self.root.protocol("WM_DELETE_WINDOW", self._cancel)
 
-    def _start(self):
+    def _set_error(self, text):
+        self.status.config(text=text, fg="#E2231A")
+
+    def _browse(self):
+        cur = self.dir_var.get().strip()
+        initial = cur if os.path.isdir(cur) else os.path.dirname(cur)
+        if not initial or not os.path.isdir(initial):
+            initial = os.path.expanduser("~")
+        chosen = self.filedialog.askdirectory(
+            parent=self.root, title="选择安装目录", initialdir=initial,
+            mustexist=False)
+        if chosen:
+            self.dir_var.set(os.path.normpath(chosen))
+            self.status.config(text="请确认安装目录后点击安装", fg="#9a9a9a")
+
+    def _cancel(self):
+        if self._started:
+            return
+        self.rc = 2
+        self.root.destroy()
+
+    def _begin_install(self):
+        if self._started:
+            return
+        try:
+            target = normalize_install_dir(self.dir_var.get())
+        except ValueError as e:
+            self._set_error(str(e))
+            return
+        err = validate_install_dir(target)
+        if err:
+            self._set_error(err)
+            return
+        self.dir_var.set(target)
+        self.installer.target = target
+        if not is_dir_writable(target) or not is_dir_writable(os.path.dirname(target)):
+            if self.messagebox.askokcancel(
+                    "需要管理员权限",
+                    "所选目录需要管理员权限：\n%s\n\n是否以管理员身份继续安装？" % target,
+                    parent=self.root):
+                if elevate(target):
+                    self.rc = 2
+                    self.root.destroy()
+                    return
+                self._set_error("未获得管理员权限，请更换目录或以管理员身份运行安装包")
+                return
+            return
+        self._started = True
+        self.entry.config(state="disabled")
+        self.btn_browse.config(state="disabled")
+        self.btn_cancel.config(state="disabled")
+        self.btn_install.config(state="disabled")
+        self.status.config(text="准备安装…", fg="#9a9a9a")
         t = threading.Thread(target=self._work, daemon=True)
         t.start()
+        self.root.after(80, self._poll)
 
     def _work(self):
         try:
@@ -780,7 +931,7 @@ class InstallerUI:
                 item = self.queue.get_nowait()
                 if item[0] == "p":
                     self.bar["value"] = item[1]
-                    self.status.config(text=item[2])
+                    self.status.config(text=item[2], fg="#9a9a9a")
                 elif item[0] == "e":
                     self.status.config(text=item[2], fg="#E2231A")
                 elif item[0] == "done":
@@ -795,7 +946,7 @@ class InstallerUI:
                 self.root.after(700, self._finish)
             else:
                 self.status.config(text="安装失败，旧版本未受影响", fg="#E2231A")
-                self.root.after(400, self.root.destroy)
+                self.root.after(1200, self.root.destroy)
             return
         self.root.after(80, self._poll)
 
@@ -854,7 +1005,7 @@ def main(argv=None):
         return rc
 
     rc = InstallerUI(inst).run()
-    if rc != 0:
+    if rc not in (0, 2):
         launch_app(inst.target)
     return rc
 
