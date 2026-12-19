@@ -3,16 +3,15 @@
 import html as html_lib
 import os
 import re
-import time
 
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QUrl
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QPainter, QDesktopServices
 from PyQt5.QtWidgets import (QApplication, QWidget, QDialog, QLabel, QPushButton,
                              QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox,
                              QLineEdit, QPlainTextEdit, QTextBrowser, QListWidget,
                              QListWidgetItem, QTreeWidget, QTreeWidgetItem,
                              QSplitter, QFileDialog, QMessageBox, QCheckBox,
-                             QStackedWidget)
+                             QStackedWidget, QScrollArea, QFrame)
 
 from utils import mail_client, theme
 
@@ -119,7 +118,7 @@ def _strip_html_quick(text):
 class MailAccountDialog(theme.DragMixin, QDialog):
     resizable = False
 
-    def __init__(self, config, account=None, parent=None):
+    def __init__(self, config, account=None, parent=None, target_width=0):
         super().__init__(parent)
         self.config = config
         self.account = dict(account) if account else None
@@ -131,11 +130,31 @@ class MailAccountDialog(theme.DragMixin, QDialog):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog |
                             Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFixedWidth(560)
+        # 跟随父窗口所在屏幕，并把宽高限制在该屏幕可用区域内
+        scr = None
+        if parent is not None:
+            try:
+                scr = QApplication.screenAt(
+                    parent.mapToGlobal(parent.rect().center()))
+            except Exception:
+                scr = None
+        scr = scr or QApplication.primaryScreen()
+        self._avail = scr.availableGeometry()
+        # 宽度优先跟随桌面管家顶部工具条，其次限制在当前屏幕可用区域内
+        try:
+            desired = int(target_width or 0)
+        except Exception:
+            desired = 0
+        if desired <= 0:
+            desired = 560
+        usable = max(280, self._avail.width() - 32)
+        dlg_w = max(min(360, usable), min(desired, usable))
+        self.setFixedWidth(dlg_w)
+        self.setMaximumHeight(max(320, self._avail.height() - 24))
 
         v = QVBoxLayout(self)
-        v.setContentsMargins(18, 16, 18, 16)
-        v.setSpacing(10)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.setSpacing(7)
 
         head = QHBoxLayout()
         bar = QWidget()
@@ -203,13 +222,34 @@ class MailAccountDialog(theme.DragMixin, QDialog):
         form.addRow("IMAP 服务器", imap_row)
         form.addRow("SMTP 服务器", smtp_row)
         form.addRow("授权码", self.ed_pwd)
-        v.addLayout(form)
 
         self.lb_status = QLabel("")
         self.lb_status.setWordWrap(True)
         self.lb_status.setStyleSheet("color:%s;font-family:'%s';font-size:8.5pt;"
                                      "background:transparent;" % (theme.TEXT_SEC, theme.FONT))
-        v.addWidget(self.lb_status)
+
+        # 表单放入滚动区：副屏分辨率较小时可滚动，不会超出屏幕
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+            "QScrollArea > QWidget > QWidget{background:transparent;}"
+            "QScrollBar:vertical{background:%s;width:8px;}"
+            "QScrollBar::handle:vertical{background:%s;min-height:24px;}"
+            "QScrollBar::add-line,QScrollBar::sub-line{height:0;}"
+            % (theme.BG_PANEL, theme.BORDER))
+        host = QWidget()
+        host.setStyleSheet("background:transparent;")
+        hv = QVBoxLayout(host)
+        hv.setContentsMargins(0, 0, 4, 0)
+        hv.setSpacing(6)
+        hv.addLayout(form)
+        hv.addWidget(self.lb_status)
+        hv.addStretch()
+        self.scroll.setWidget(host)
+        v.addWidget(self.scroll)
 
         btns = QHBoxLayout()
         self.btn_test = QPushButton("测试连接")
@@ -242,7 +282,18 @@ class MailAccountDialog(theme.DragMixin, QDialog):
 
         self.cb_preset.currentIndexChanged.connect(self._preset_changed)
         self._fill_from_account()
+        # 依据内容与可用屏幕高度决定滚动区高度，并让整个窗口在屏幕内居中
+        host.adjustSize()
+        want_scroll = max(host.sizeHint().height(), host.minimumSizeHint().height()) + 4
+        max_scroll = max(200, self._avail.height() - 170)
+        self.scroll.setFixedHeight(min(want_scroll, max_scroll))
         self.adjustSize()
+        g = self._avail
+        x = max(g.left() + 8, min(g.center().x() - self.width() // 2,
+                                   g.right() - self.width() - 8))
+        y = max(g.top() + 8, min(g.center().y() - self.height() // 2,
+                                  g.bottom() - self.height() - 8))
+        self.move(x, y)
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -607,10 +658,11 @@ class MailWindow(theme.DragMixin, QWidget):
     min_w = 900
     min_h = 560
 
-    def __init__(self, config, notify=None):
+    def __init__(self, config, notify=None, width_provider=None):
         super().__init__()
         self.config = config
         self.notify = notify or (lambda *a: None)
+        self.width_provider = width_provider
         self._workers = []
         self._tokens = {"folders": 0, "messages": 0, "body": 0}
         self._accounts = []
@@ -626,6 +678,7 @@ class MailWindow(theme.DragMixin, QWidget):
         self._loaded = False
         self._placed = False
         self._last_inbox_uid = {}
+        self._inbox_poll_running = False
 
         self.setWindowTitle("邮箱")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
@@ -862,11 +915,16 @@ class MailWindow(theme.DragMixin, QWidget):
     def _reset_poll_timer(self):
         mail = self.config.get("mail") or {}
         try:
-            mins = float(mail.get("poll_interval_min", 5) or 5)
+            mins = float(mail.get("poll_interval_min", 2) or 2)
         except Exception:
-            mins = 5.0
+            mins = 2.0
+        if abs(mins - 5.0) < 1e-6:
+            # 兼容旧版默认值 5 分钟：缩短为新默认 2 分钟，提示更及时
+            mins = 2.0
         mins = max(1.0, min(mins, 120.0))
         self._poll_timer.setInterval(int(mins * 60 * 1000))
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
 
     def reload_accounts(self, select_id=None, force=False):
         mail = self.config.get("mail") or {}
@@ -990,8 +1048,17 @@ class MailWindow(theme.DragMixin, QWidget):
         else:
             self.load_folders()
 
+    def _dock_target_width(self):
+        if callable(self.width_provider):
+            try:
+                return int(self.width_provider() or 0)
+            except Exception:
+                return 0
+        return 0
+
     def add_account(self):
-        dlg = MailAccountDialog(self.config, None, self)
+        dlg = MailAccountDialog(self.config, None, self,
+                                target_width=self._dock_target_width())
         if dlg.exec_() != QDialog.Accepted:
             return
         if dlg.result_account:
@@ -1002,7 +1069,8 @@ class MailWindow(theme.DragMixin, QWidget):
         if not self._current_account:
             self.add_account()
             return
-        dlg = MailAccountDialog(self.config, self._current_account, self)
+        dlg = MailAccountDialog(self.config, self._current_account, self,
+                                target_width=self._dock_target_width())
         if dlg.exec_() != QDialog.Accepted:
             return
         if dlg.deleted:
@@ -1054,21 +1122,31 @@ class MailWindow(theme.DragMixin, QWidget):
         self._run(mail_client.list_messages, (acc, self._password, folder_raw),
                   ok, fail)
 
-    def _check_new_inbox(self, allow_notify):
-        if (self._current_folder or "").upper() != "INBOX":
-            return
-        if not self._messages:
-            return
-        max_uid = max(m.get("uid", 0) for m in self._messages)
+    def _process_inbox_items(self, items, allow_notify):
+        """比较收件箱 UID 基线，发现新邮件时触发提示；首次只建立基线。"""
+        if not items:
+            return []
+        max_uid = max((m.get("uid") or 0) for m in items)
         key = self._current_id
         prev = self._last_inbox_uid.get(key)
         self._last_inbox_uid[key] = max(prev or 0, max_uid)
         if prev is None or not allow_notify or max_uid <= prev:
-            return
-        fresh = [m for m in self._messages if m.get("uid", 0) > prev and not m.get("seen")]
+            return []
+        fresh = [m for m in items
+                 if (m.get("uid") or 0) > prev and not m.get("seen")]
         if fresh:
-            m = fresh[0]
-            self.notify("新邮件", "%s：%s" % (m.get("from") or "", m.get("subject") or ""))
+            fresh.sort(key=lambda x: x.get("uid") or 0)
+            m = fresh[-1]
+            summary = "%s：%s" % (m.get("from") or "", m.get("subject") or "")
+            if len(fresh) > 1:
+                summary = "收到 %d 封新邮件 · %s" % (len(fresh), summary)
+            self.notify("新邮件", summary)
+        return fresh
+
+    def _check_new_inbox(self, allow_notify):
+        if (self._current_folder or "").upper() != "INBOX":
+            return []
+        return self._process_inbox_items(self._messages, allow_notify)
 
     def apply_filter(self, *_args):
         kw = (self.ed_search.text() or "").strip().lower()
@@ -1280,14 +1358,33 @@ class MailWindow(theme.DragMixin, QWidget):
         return w
 
     def _auto_refresh(self):
-        if not self.isVisible() or not self._current_account or not self._password:
+        """定时轮询：窗口可见时刷新当前文件夹；隐藏时后台检查收件箱新邮件。"""
+        if not self._current_account or not self._password:
             return
-        if not self._current_folder:
-            return
-        # 自动刷新时静默更新当前文件夹，并在收件箱有新邮件时通知
-        token = self._tokens["messages"]
+        on_inbox = (self._current_folder or "").upper() == "INBOX"
+        if self.isVisible() and self._current_folder:
+            self._refresh_visible_folder()
+            if on_inbox:
+                return
+        # 隐藏或在其他文件夹时，后台检查收件箱并提示
+        self._poll_inbox_background()
+
+    def _refresh_visible_folder(self):
         acc = self._current_account
+        if not acc or not self._password or not self._current_folder:
+            return
         folder = self._current_folder
+        # 用新的 token 防止与用户操作混在一起，但静默失败
+        self._tokens["messages"] += 1
+        token = self._tokens["messages"]
+        w = _Worker(mail_client.list_messages, acc, self._password, folder)
+        self._workers.append(w)
+
+        def cleanup():
+            try:
+                self._workers.remove(w)
+            except ValueError:
+                pass
 
         def ok(items):
             if token != self._tokens["messages"] or acc is not self._current_account:
@@ -1308,22 +1405,34 @@ class MailWindow(theme.DragMixin, QWidget):
                         break
             self._check_new_inbox(True)
 
-        # 用新的 token 防止与用户滚动操作混在一起，但静默失败
-        self._tokens["messages"] += 1
-        token = self._tokens["messages"]
-        w = _Worker(mail_client.list_messages, acc, self._password, folder)
-        self._workers.append(w)
-
-        def cleanup():
-            try:
-                self._workers.remove(w)
-            except ValueError:
-                pass
-
         w.ok.connect(lambda res: (cleanup(), ok(res)))
         w.fail.connect(lambda _msg: cleanup())
         w.finished.connect(w.deleteLater)
         w.start()
+
+    def _poll_inbox_background(self):
+        acc = self._current_account
+        if not acc or not self._password or self._inbox_poll_running:
+            return
+        self._inbox_poll_running = True
+        key = self._current_id
+
+        def done():
+            self._inbox_poll_running = False
+
+        def ok(items):
+            done()
+            if acc is not self._current_account or key != self._current_id:
+                return
+            self._process_inbox_items(items or [], True)
+
+        self._run(mail_client.list_messages, (acc, self._password, "INBOX"),
+                  ok, lambda _msg: done())
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._current_account and self._password and self._current_folder:
+            QTimer.singleShot(120, self.refresh_current)
 
     def open_panel(self):
         if self.isMinimized():

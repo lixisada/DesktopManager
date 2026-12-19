@@ -24,6 +24,12 @@ DEFAULT_CONFIG = {
     "quick_launch": {
         "items": [],   # {name, path}
     },
+    "dock_features": [],   # 用户自定义添加到工具条的推荐功能 id 列表
+    "opacity": 1.0,        # 软件整体窗口透明度 0.35 ~ 1.0
+    "weather": {
+        "city": "",        # 留空则按网络出口自动定位
+        "refresh_min": 30,
+    },
     "eye_care": {
         "enabled": False,
         "color": "#FFB347",
@@ -44,7 +50,7 @@ DEFAULT_CONFIG = {
     "mail": {
         "accounts": [],
         "active_id": "",
-        "poll_interval_min": 5,
+        "poll_interval_min": 2,
     },
     "update": {
         "enabled": True,
@@ -105,11 +111,5 @@ class Config(QObject):
     def set(self, key, value):
         self.data[key] = value
         self.save()
-
-    def get_note_dir(self):
-        d = os.path.join(CONFIG_DIR, "notes")
-        os.makedirs(d, exist_ok=True)
-        return d
-
 
 config = Config()

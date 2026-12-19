@@ -9,8 +9,9 @@
 import os
 import shutil
 import time
-from PyQt5.QtCore import (Qt, QSize, QFileInfo, QTimer, QEvent, QPoint, QRect)
-from PyQt5.QtGui import QIcon, QPainter, QColor, QCursor
+from PyQt5.QtCore import (Qt, QSize, QFileInfo, QTimer, QEvent, QPoint, QRect,
+                          QRectF)
+from PyQt5.QtGui import QIcon, QPainter, QColor, QCursor, QPixmap
 from PyQt5.QtWidgets import (QWidget, QLabel, QListWidget, QListWidgetItem,
                              QVBoxLayout, QHBoxLayout, QPushButton, QTabBar,
                              QFileIconProvider, QMenu, QAction, QApplication,
@@ -237,9 +238,73 @@ class BoxPanel(QWidget):
         self._apply_size_from_cfg()
         self._place_handles()
 
+    def _shared_edges(self):
+        """返回与其它可见抽屉窗口紧贴的边（left/top），用于合并相邻边框。"""
+        edges = set()
+        try:
+            my = self.mapToGlobal(QPoint(0, 0))
+            mx, myy, mw, mh = my.x(), my.y(), self.width(), self.height()
+            panels = [self.manager.panel] + list(self.manager.floats.values())
+            for o in panels:
+                if o is self or o is None or not o.isVisible():
+                    continue
+                op = o.mapToGlobal(QPoint(0, 0))
+                ox, oy, ow, oh = op.x(), op.y(), o.width(), o.height()
+                overlap_y = min(myy + mh, oy + oh) - max(myy, oy)
+                overlap_x = min(mx + mw, ox + ow) - max(mx, ox)
+                # 左侧紧贴：由左侧邻居保留右边框，本窗口隐藏左边框
+                if abs((ox + ow) - mx) <= 1 and overlap_y > 24:
+                    edges.add("left")
+                # 上方紧贴：由上方邻居保留下边框，本窗口隐藏上边框
+                if abs((oy + oh) - myy) <= 1 and overlap_x > 24:
+                    edges.add("top")
+        except Exception:
+            pass
+        return frozenset(edges)
+
+    def _panel_pixmap(self, edges):
+        """缓存面板底图；贴合边用内侧像素覆盖，去掉相邻窗口的双重边框。"""
+        w, h = self.width(), self.height()
+        try:
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+        except Exception:
+            dpr = 1.0
+        key = (w, h, round(dpr, 2), theme.CURRENT_SKIN, theme.CURRENT_MODE,
+               bool(theme.ROUNDED_ENABLED), tuple(sorted(edges)))
+        pm = getattr(self, "_bg_cache", None)
+        if pm is not None and getattr(self, "_bg_cache_key", None) == key:
+            return pm
+        # 按屏幕缩放绘制物理像素底图，避免高 DPI 下细边框发虚
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = QPixmap(pw, ph)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        theme.draw_panel(p, QRect(0, 0, w, h))
+        p.end()
+        strip = 4
+        strip_px = max(1, int(round(strip * dpr)))
+        painter = QPainter(pm)
+        if "left" in edges and pw > strip_px * 2:
+            src = pm.copy(strip_px, 0, strip_px, ph)
+            src.setDevicePixelRatio(dpr)
+            painter.drawPixmap(QRectF(0, 0, strip, h), src,
+                               QRectF(0, 0, strip, h))
+        if "top" in edges and ph > strip_px * 2:
+            src = pm.copy(0, strip_px, pw, strip_px)
+            src.setDevicePixelRatio(dpr)
+            painter.drawPixmap(QRectF(0, 0, w, strip), src,
+                               QRectF(0, 0, w, strip))
+        painter.end()
+        self._bg_cache = pm
+        self._bg_cache_key = key
+        return pm
+
     def paintEvent(self, e):
         p = QPainter(self)
-        theme.draw_panel(p, self.rect())
+        p.drawPixmap(0, 0, self._panel_pixmap(self._shared_edges()))
+        p.end()
 
     # ---------- 构建界面 ----------
     def _build(self):
@@ -260,7 +325,7 @@ class BoxPanel(QWidget):
         bar.setStyleSheet("background:%s;" % theme.ACCENT)
         bar.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         hl.addWidget(bar)
-        title_txt = "桌面抽屉" if not self._floating else "桌面抽屉 · %s" % self._only
+        title_txt = "桌面抽屉" if not self._floating else "【%s】抽屉" % self._only
         self._title_full = title_txt
         title = QLabel(title_txt)
         self.title_lbl = title
@@ -304,6 +369,7 @@ class BoxPanel(QWidget):
 
         # 标签栏（每个标签内嵌该分类独立的排序/查看按钮）
         tabrow = QWidget()
+        self._tabrow = tabrow
         tabrow.setStyleSheet("background:transparent;border:none;")
         th = QHBoxLayout(tabrow)
         th.setContentsMargins(8, 0, 8, 0)
@@ -334,6 +400,7 @@ class BoxPanel(QWidget):
         v.addWidget(tabrow)
 
         lnwrap = QWidget()
+        self._lnwrap = lnwrap
         lnwrap.setStyleSheet("background:transparent;border:none;")
         ll = QHBoxLayout(lnwrap)
         ll.setContentsMargins(8, 0, 8, 0)
@@ -343,6 +410,10 @@ class BoxPanel(QWidget):
         ln.setStyleSheet("background:%s;" % theme.BORDER)
         ll.addWidget(ln)
         v.addWidget(lnwrap)
+        if self._floating:
+            # 独立分类窗口标题已表明分类与数量，隐藏单分类标签栏及分隔线
+            self._tabrow.hide()
+            self._lnwrap.hide()
 
         # 列表区域：四周留出内边距，避免图标紧贴窗口顶部/边缘
         body = QWidget()
@@ -539,9 +610,17 @@ class BoxPanel(QWidget):
         super().moveEvent(e)
         if self._floating:
             self._size_timer.start(500)
+        self._notify_sibling_panels()
+
+    def _notify_sibling_panels(self):
+        try:
+            self.manager.refresh_panel_edges()
+        except Exception:
+            pass
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._notify_sibling_panels()
         try:
             self.grip.move(self.width() - self.grip.width() - 3,
                            self.height() - self.grip.height() - 3)
@@ -645,8 +724,8 @@ class BoxPanel(QWidget):
         if t in (QEvent.MouseButtonPress, QEvent.MouseMove,
                  QEvent.MouseButtonRelease):
             gp = ev.globalPos()
-            # 独立窗口：按住顶栏空白处拖动窗口
-            if obj is self._head and self._floating:
+            # 主抽屉窗口与独立分类窗口：按住顶栏空白处均可拖动并磁吸
+            if obj is self._head:
                 if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
                     edge = theme.edge_at(self, self.mapFromGlobal(gp))
                     if edge:
@@ -657,7 +736,8 @@ class BoxPanel(QWidget):
                 if t == QEvent.MouseMove and self._drag_off is not None and \
                         (ev.buttons() & Qt.LeftButton):
                     raw = gp - self._drag_off
-                    self.move(theme.snap_move(self, raw))
+                    target = theme.snap_move(self, raw)
+                    self.move(theme.clamp_to_screen(self, target))
                     return True
                 if t == QEvent.MouseButtonRelease:
                     if getattr(self, "_resize_edge", None):
@@ -665,7 +745,10 @@ class BoxPanel(QWidget):
                         return True
                     if self._drag_off is not None:
                         self._drag_off = None
-                        self._size_timer.start(200)
+                        if self._floating:
+                            self._size_timer.start(200)
+                        else:
+                            self.manager.save_panel_pos()
                         return True
             lp = self.mapFromGlobal(gp)
             if t == QEvent.MouseButtonPress:
@@ -1018,6 +1101,8 @@ class BoxManager:
         cfg.setdefault("tab", None)
         cfg.setdefault("panel", None)
         cfg.setdefault("panel_custom", False)
+        cfg.setdefault("panel_pos", None)
+        cfg.setdefault("panel_pos_custom", False)
         if not isinstance(cfg.get("detached"), list):
             cfg["detached"] = []
         if not isinstance(cfg.get("float_geom"), dict):
@@ -1183,12 +1268,32 @@ class BoxManager:
     def restore_to_desktop(self):
         return org.restore_to_desktop()
 
+    def save_panel_pos(self):
+        """记录用户手动拖动后的主抽屉位置（静默保存，避免工具条重建闪动）。"""
+        cfg = self._cfg()
+        g = self.panel.geometry()
+        cfg["panel_pos"] = [g.x(), g.y()]
+        cfg["panel_pos_custom"] = True
+        self.config.save(notify=False)
+
     def follow_dock(self):
         d = self.dock
         if d is None or not d.isVisible():
             return
         # 未手动调整宽度时，格子主窗口默认与顶部工具条等宽
         self.panel.apply_default_width(d.width())
+        cfg = self._cfg()
+        if cfg.get("panel_pos_custom") and isinstance(cfg.get("panel_pos"), list) \
+                and len(cfg["panel_pos"]) == 2:
+            # 用户手动放置过主抽屉：保持其位置，仅做屏幕范围保护
+            try:
+                pos = QPoint(int(cfg["panel_pos"][0]), int(cfg["panel_pos"][1]))
+                pos = theme.clamp_to_screen(self.panel, pos)
+                if self.panel.pos() != pos:
+                    self.panel.move(pos)
+            except Exception:
+                pass
+            return
         scr = theme.screen_for(d.frameGeometry().center()) \
             or QApplication.primaryScreen()
         g = scr.availableGeometry()
@@ -1228,12 +1333,21 @@ class BoxManager:
             if not self.panel.isVisible():
                 self.panel.show()
             self.follow_dock()
+        self.refresh_panel_edges()
+
+    def refresh_panel_edges(self):
+        """窗口位置/显隐变化后刷新所有抽屉窗口，重新计算相邻合并边框。"""
+        for p in [self.panel] + list(self.floats.values()):
+            if p is not None:
+                p.update()
 
     def reset_layout(self):
         cfg = self.config.get("boxes")
         cfg["closed"] = []
         cfg["panel"] = None
         cfg["panel_custom"] = False
+        cfg["panel_pos"] = None
+        cfg["panel_pos_custom"] = False
         cfg["tab"] = None
         cfg["detached"] = []
         self.config.save()

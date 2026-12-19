@@ -433,6 +433,8 @@ class AISettingsDialog(theme.DragMixin, QDialog):
 
 
 class AIChatWindow(theme.DragMixin, QWidget):
+    # 后台生成完成且窗口未处于前台时发出，用于工具条上的动态提示
+    answer_ready = pyqtSignal()
     """独立 AI 对话面板：多轮对话、流式输出、停止、清空、模型设置。"""
 
     def __init__(self, config, history=None):
@@ -829,6 +831,12 @@ class AIChatWindow(theme.DragMixin, QWidget):
             self.lb_status.setText("已停止生成")
         else:
             self.lb_status.setText("生成完成")
+            has_text = bool(self.messages and
+                            self.messages[-1]["role"] == "assistant" and
+                            (self.messages[-1].get("content") or "").strip())
+            if has_text and (not self.isVisible() or self.isMinimized() or
+                             not self.isActiveWindow()):
+                self.answer_ready.emit()
         self._render()
         self.input.setEnabled(True)
         self.btn_attach.setEnabled(True)

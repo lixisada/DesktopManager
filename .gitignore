@@ -24,6 +24,9 @@ dist/
 *.bak
 error_log.txt
 
+# ---------- 本地测试截图 ----------
+.screenshots/
+
 # ---------- 编辑器 / 系统 ----------
 .vscode/
 .idea/

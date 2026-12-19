@@ -433,6 +433,14 @@ QMenu {{
 QMenu::item {{ padding: 6px 24px; }}
 QMenu::item:selected {{ background: {BG_HOVER}; }}
 QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px 8px; }}
+QToolTip {{
+    background: {BG_CARD};
+    color: {TEXT};
+    border: 1px solid {BORDER_LIGHT};
+    padding: 4px 7px;
+    font-family: "{FONT}";
+    font-size: 8.5pt;
+}}
 QScrollBar:vertical {{
     background: {BG_INPUT}; width: 9px; margin: 0; border: none;
 }}
@@ -1335,7 +1343,7 @@ def _is_snappable(w):
     from PyQt5.QtCore import Qt
     if not w.isVisible():
         return False
-    if w.windowFlags() & Qt.Popup:
+    if (w.windowFlags() & Qt.WindowType_Mask) in (Qt.Popup, Qt.ToolTip):
         return False
     if w.objectName() in ("eye_overlay", "overlay"):
         return False

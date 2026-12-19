@@ -7,7 +7,7 @@
 
 用法::
 
-    python scripts/make_manifest.py --installer dist/DesktopManager_Setup_v2.4.0.exe --repo owner/repo
+    python scripts/make_manifest.py --installer dist/DesktopManager_Setup_vX.Y.Z.exe --repo owner/repo
     python scripts/make_manifest.py --installer ... --asset-url https://cdn.example.com/x.exe
 """
 import argparse

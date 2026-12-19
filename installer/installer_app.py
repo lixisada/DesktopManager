@@ -5,13 +5,13 @@
 
 用法::
 
-    DesktopManager_Setup_v2.4.0.exe                     图形界面安装
-    DesktopManager_Setup_v2.4.0.exe --silent --restart --dir "C:\\...\\DesktopManager"
+    DesktopManager_Setup_vX.Y.Z.exe                     图形界面安装
+    DesktopManager_Setup_vX.Y.Z.exe --silent --restart --dir "C:\\...\\DesktopManager"
                                                         静默安装（客户端在线更新调用）
-    DesktopManager_Setup_v2.4.0.exe --silent --restart --patch patch.zip --dir "..."
+    DesktopManager_Setup_vX.Y.Z.exe --silent --restart --patch patch.zip --dir "..."
                                                         应用增量补丁（补丁助手调用）
-    DesktopManager_Setup_v2.4.0.exe --uninstall          卸载
-    DesktopManager_Setup_v2.4.0.exe --uninstall --purge-data   卸载并删除个人配置
+    DesktopManager_Setup_vX.Y.Z.exe --uninstall          卸载
+    DesktopManager_Setup_vX.Y.Z.exe --uninstall --purge-data   卸载并删除个人配置
 
 静默安装失败时会把新目录整体回退到安装前的状态，并弹出提示，然后再启动旧版本。
 """

@@ -4,19 +4,35 @@
 顶部常驻、可拖动、边缘磁吸；集中放所有功能和快捷启动图标。
 点击「整理」直接把桌面未归类文件归类进对应桌面格子。
 """
+import datetime
 import os
 from PyQt5.QtCore import (Qt, QSize, QPoint, QEvent, QTimer,
-                          QPointF, QRectF, QMimeData)
+                          QPointF, QRectF, QMimeData, QThread, pyqtSignal)
 from PyQt5.QtGui import QPainter, QColor, QPen, QDrag
 from PyQt5.QtWidgets import (QWidget, QLabel, QPushButton, QHBoxLayout,
-                             QGridLayout, QMenu, QAction, QToolButton,
-                             QApplication, QDialog)
+                             QVBoxLayout, QGridLayout, QMenu, QAction,
+                             QToolButton, QApplication, QDialog, QInputDialog)
 
-from utils import theme, win_api
+from utils import theme, win_api, weather, icons
+from modules.calendar_ui import LunarCalendarDialog, _fmt_info
 from utils.icons import high_res_file_icon
-from modules.quick_launch import builtin_apps, installed_apps, AppPickerDialog
+from modules.quick_launch import (builtin_apps, AppPickerDialog,
+                                  prewarm_installed_apps)
 
 BAR_H = 38
+
+# 可自定义添加到工具条的推荐功能（默认只保留「整理」「抽屉」两个核心功能）
+FEATURES = [
+    {"id": "search", "label": "搜索", "desc": "全局搜索应用与文件"},
+    {"id": "screenshot", "label": "截图", "desc": "区域截图"},
+    {"id": "ai", "label": "AI 助手", "desc": "与已配置的大模型对话"},
+    {"id": "mail", "label": "邮箱", "desc": "收件箱 / 阅读 / 写邮件"},
+    {"id": "notes", "label": "笔记", "desc": "随手记 / 文本编辑器"},
+    {"id": "eye", "label": "护眼", "desc": "护眼模式开关"},
+    {"id": "rest", "label": "休息", "desc": "定时休息提醒开关"},
+]
+FEATURE_MAP = {f["id"]: f for f in FEATURES}
+
 QUICK_COLS = 8      # 每行最多排列的常用软件图标数量，超出自动换行
 QUICK_BTN = 26      # 图标按钮边长（逻辑像素）
 QUICK_ICON = 21     # 图标逻辑尺寸（自动按屏幕 DPI 生成高分物理像素图标）
@@ -216,12 +232,26 @@ class _QuickHost(QWidget):
             return 0
         return best.idx + (1 if pos.x() > best.geometry().center().x() else 0)
 
+    def _external_paths(self, e):
+        md = e.mimeData()
+        if not md.hasUrls():
+            return []
+        paths = []
+        for u in md.urls():
+            if u.isLocalFile():
+                p = u.toLocalFile()
+                if os.path.isfile(p):
+                    paths.append(p)
+        return paths
+
     def dragEnterEvent(self, e):
         if e.mimeData().hasFormat(self.MIME):
             e.setDropAction(Qt.MoveAction)
             e.accept()
             self._drop_idx = self._index_at(e.pos())
             self.update()
+        elif self._external_paths(e):
+            e.acceptProposedAction()
         else:
             e.ignore()
 
@@ -233,6 +263,8 @@ class _QuickHost(QWidget):
             if idx != self._drop_idx:
                 self._drop_idx = idx
                 self.update()
+        elif self._external_paths(e):
+            e.acceptProposedAction()
         else:
             e.ignore()
 
@@ -242,22 +274,29 @@ class _QuickHost(QWidget):
         super().dragLeaveEvent(e)
 
     def dropEvent(self, e):
-        if not e.mimeData().hasFormat(self.MIME):
-            e.ignore()
-            return
-        try:
-            src = int(bytes(e.mimeData().data(self.MIME)).decode("ascii"))
-        except Exception:
+        if e.mimeData().hasFormat(self.MIME):
+            try:
+                src = int(bytes(e.mimeData().data(self.MIME)).decode("ascii"))
+            except Exception:
+                self._drop_idx = None
+                self.update()
+                e.ignore()
+                return
+            target = self._index_at(e.pos())
             self._drop_idx = None
             self.update()
-            e.ignore()
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+            self.dock._reorder_quick(src, target)
             return
-        target = self._index_at(e.pos())
-        self._drop_idx = None
-        self.update()
-        e.setDropAction(Qt.MoveAction)
-        e.accept()
-        self.dock._reorder_quick(src, target)
+        paths = self._external_paths(e)
+        if paths:
+            entries = [{"name": os.path.splitext(os.path.basename(p))[0],
+                        "path": p} for p in paths]
+            e.acceptProposedAction()
+            self.dock.app.add_quick_entries(entries)
+            return
+        e.ignore()
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -282,16 +321,87 @@ class _QuickHost(QWidget):
         p.end()
 
 
+class _WeatherWorker(QThread):
+    ok = pyqtSignal(dict)
+    fail = pyqtSignal(str)
+
+    def __init__(self, city=""):
+        super().__init__()
+        self.city = city or ""
+
+    def run(self):
+        try:
+            self.ok.emit(weather.fetch_weather(self.city))
+        except Exception as e:
+            self.fail.emit(str(e))
+
+
+class _DateButton(QWidget):
+    """工具条日期区：上方公历（较大），下方农历（较小），点击打开万年历。"""
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(30)
+        self.setToolTip("万年历 · 点击查看月历")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(4, 0, 4, 0)
+        v.setSpacing(0)
+        self.lb_solar = QLabel("")
+        self.lb_lunar = QLabel("")
+        for lb in (self.lb_solar, self.lb_lunar):
+            lb.setAlignment(Qt.AlignCenter)
+            lb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.lb_solar.setFixedHeight(16)
+        self.lb_lunar.setFixedHeight(13)
+        self.lb_solar.setStyleSheet(
+            "color:%s;font-family:'%s';font-size:8.5pt;font-weight:600;"
+            "background:transparent;" % (theme.TEXT, theme.FONT_MONO))
+        self.lb_lunar.setStyleSheet(
+            "color:%s;font-family:'%s';font-size:7pt;"
+            "background:transparent;" % (theme.TEXT_SEC, theme.FONT))
+        v.addWidget(self.lb_solar)
+        v.addWidget(self.lb_lunar)
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.pos()):
+            self.clicked.emit()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, e):
+        if self._hover:
+            p = QPainter(self)
+            p.fillRect(self.rect(), QColor(theme.BG_HOVER))
+            p.end()
+
+
 class DesktopDock(theme.DragMixin, QWidget):
     def __init__(self, app):
         super().__init__()
         self.app = app
+        self._alerts = set()
+        self._calendar_dlg = None
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
                             Qt.Tool)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setObjectName("dock")
         self._build()
+        prewarm_installed_apps()
         try:
             app.config.changed.connect(self._on_config_changed)
         except Exception:
@@ -335,10 +445,53 @@ class DesktopDock(theme.DragMixin, QWidget):
         b.setCursor(Qt.PointingHandCursor)
         b.setStyleSheet(
             "QPushButton{background:%s;color:#fff;border:1px solid %s;"
-            "border-radius:%s;font-size:8pt;padding:0 10px;}"
+            "border-radius:%s;font-size:8pt;font-weight:600;padding:0 12px;}"
             "QPushButton:hover{background:%s;}"
             % (theme.ACCENT, theme.ACCENT, theme.RADIUS, theme.ACCENT_HOVER))
         b.clicked.connect(cb)
+        return b
+
+    def _core_toggle(self, text, tip, cb, checked=False):
+        """核心功能开关：比可配置功能更醒目（实线边框 + 加粗）。"""
+        b = QPushButton(text)
+        b.setFixedHeight(24)
+        b.setCheckable(True)
+        b.setChecked(checked)
+        b.setToolTip(tip)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setStyleSheet(
+            "QPushButton{background:%s;color:%s;border:1px solid %s;"
+            "border-radius:%s;font-size:8pt;font-weight:600;padding:0 11px;}"
+            "QPushButton:hover{border-color:%s;background:%s;}"
+            "QPushButton:checked{background:%s;color:#fff;border:1px solid %s;}"
+            % (theme.BG_CARD, theme.TEXT, theme.ACCENT, theme.RADIUS,
+               theme.ACCENT, theme.BG_HOVER, theme.ACCENT, theme.ACCENT))
+        b.clicked.connect(cb)
+        return b
+
+    def _feature_btn(self, text, tip, checkable=False, checked=False):
+        """可配置的推荐功能：内嵌功能区中的扁平标签按钮，与核心按钮区分。"""
+        b = QPushButton(text)
+        b.setFixedHeight(22)
+        b.setToolTip(tip)
+        b.setCursor(Qt.PointingHandCursor)
+        if checkable:
+            b.setCheckable(True)
+            b.setChecked(checked)
+        b.setStyleSheet(
+            "QPushButton{background:transparent;color:%s;border:none;"
+            "border-bottom:2px solid transparent;border-radius:%s;"
+            "font-size:8pt;padding:0 9px;}"
+            "QPushButton:hover{background:%s;color:%s;"
+            "border-bottom:2px solid %s;}"
+            "QPushButton:checked{background:%s;color:#fff;"
+            "border-bottom:2px solid %s;}"
+            "QPushButton[alert=\"true\"],"
+            "QPushButton[alert=\"true\"]:hover,"
+            "QPushButton[alert=\"true\"]:checked{"
+            "border-bottom:2px solid #e5484d;}"
+            % (theme.TEXT_SEC, theme.RADIUS, theme.BG_HOVER, theme.TEXT,
+               theme.ACCENT, theme.ACCENT, theme.ACCENT))
         return b
 
     def _build(self):
@@ -350,44 +503,77 @@ class DesktopDock(theme.DragMixin, QWidget):
         lay.setContentsMargins(10, 4, 8, 4)
         lay.setSpacing(4)
 
-        dot = QWidget()
-        dot.setFixedSize(10, 2)
-        dot.setStyleSheet("background:%s;" % theme.ACCENT)
-        lay.addWidget(dot)
-        lay.addSpacing(2)
-        brand = QLabel("桌面管家")
-        brand.setStyleSheet("color:%s;font-size:9pt;font-weight:600;"
-                            "background:transparent;" % theme.TEXT)
-        brand.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        lay.addWidget(brand)
-        lay.addSpacing(6)
+        # 软件 Logo（替代文字品牌名）
+        logo = QLabel()
+        logo.setFixedSize(24, 24)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(icons.app_icon().pixmap(22, 22))
+        logo.setToolTip("桌面管家")
+        logo.setStyleSheet("background:transparent;")
+        logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(logo)
+        lay.addSpacing(4)
+
+        # 日期 / 农历紧随 Logo 之后展示
+        self.btn_date = _DateButton()
+        self.btn_date.clicked.connect(self.show_calendar)
+        lay.addWidget(self.btn_date)
+        self._update_date_label()
+        self._date_timer = QTimer(self)
+        self._date_timer.setInterval(30000)
+        self._date_timer.timeout.connect(self._update_date_label)
+        self._date_timer.start()
+
+        sep_date = QWidget()
+        sep_date.setFixedSize(1, 18)
+        sep_date.setStyleSheet("background:%s;" % theme.BORDER)
+        lay.addSpacing(4)
+        lay.addWidget(sep_date)
+        lay.addSpacing(4)
 
         cfg = self.app.config
         lay.addWidget(self._primary("整理", "把桌面未归类文件归类进对应桌面抽屉",
                                     self.app.organize_desktop))
-        self.btn_boxes = self._btn("抽屉", "显示/隐藏桌面分类抽屉", self.app.toggle_boxes,
-                                   checkable=True,
-                                   checked=self.app.boxes.is_enabled())
+        self.btn_boxes = self._core_toggle(
+            "抽屉", "显示/隐藏桌面分类抽屉（核心功能）",
+            self.app.toggle_boxes, checked=self.app.boxes.is_enabled())
         lay.addWidget(self.btn_boxes)
-        lay.addWidget(self._btn("搜索", "全局搜索", self.app.popup_search))
-        lay.addWidget(self._btn("截图", "区域截图", self.app.take_screenshot))
-        lay.addWidget(self._btn("笔记", "随手记 / 文本编辑器（支持 JSON/HTML/BAT/Markdown）",
-                                self.app.open_editor))
-        lay.addWidget(self._btn("AI", "AI 助手：与已配置的大模型对话",
-                                self.app.open_ai_chat))
-        lay.addWidget(self._btn("邮箱", "邮箱：收件箱 / 查看邮件 / 写邮件",
-                                self.app.open_mail))
-        self.btn_eye = self._btn("护眼", "护眼模式开关",
-                                 lambda: self.app.set_eye(self.btn_eye.isChecked()),
-                                 checkable=True,
-                                 checked=cfg.get("eye_care", {}).get("enabled", False))
-        lay.addWidget(self.btn_eye)
-        self.btn_rest = self._btn(
-            "休息", "定时休息提醒：开启后按设定间隔弹窗提醒你休息眼睛和肩颈",
-            lambda: self.app.set_rest(self.btn_rest.isChecked()),
-            checkable=True,
-            checked=cfg.get("rest_reminder", {}).get("enabled", False))
-        lay.addWidget(self.btn_rest)
+
+        sep_core = QWidget()
+        sep_core.setFixedSize(1, 18)
+        sep_core.setStyleSheet("background:%s;" % theme.BORDER)
+        lay.addSpacing(3)
+        lay.addWidget(sep_core)
+        lay.addSpacing(3)
+
+        # 可配置的推荐功能区域：深色凹槽容器 + 扁平标签按钮，与实心/强调核心按钮区分
+        self.feature_host = QWidget()
+        self.feature_host.setObjectName("featureBox")
+        self.feature_host.setAttribute(Qt.WA_StyledBackground, True)
+        self.feature_host.setFixedHeight(24)
+        self.feature_host.setStyleSheet(
+            "QWidget#featureBox{background:%s;border:1px solid %s;}"
+            % (theme.BG_DEEP, theme.BORDER))
+        self.feature_lay = QHBoxLayout(self.feature_host)
+        self.feature_lay.setContentsMargins(2, 0, 2, 0)
+        self.feature_lay.setSpacing(0)
+        lay.addWidget(self.feature_host)
+        self._feature_btns = {}
+        self.btn_features = QPushButton("＋ 功能")
+        self.btn_features.setFixedHeight(24)
+        self.btn_features.setCursor(Qt.PointingHandCursor)
+        self.btn_features.setToolTip(
+            "添加 / 移除工具条上的推荐功能（搜索、截图、AI 助手、邮箱等）")
+        self.btn_features.setStyleSheet(
+            "QPushButton{background:%s;color:%s;border:1px solid %s;"
+            "border-radius:%s;font-size:8pt;padding:0 9px;}"
+            "QPushButton:hover{background:%s;color:%s;border-color:%s;}"
+            % (theme.BG_CARD, theme.TEXT_SEC, theme.BORDER, theme.RADIUS,
+               theme.BG_HOVER, theme.ACCENT, theme.ACCENT))
+        self.btn_features.clicked.connect(self._features_menu)
+        lay.addWidget(self.btn_features)
+        self._rebuild_features()
+
         more = self._btn("更多▾", "更多操作", self._more_menu)
         lay.addWidget(more)
 
@@ -399,17 +585,20 @@ class DesktopDock(theme.DragMixin, QWidget):
         lay.addSpacing(4)
 
         self._quick_host = _QuickHost(self)
+        self._quick_host.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._quick_host.customContextMenuRequested.connect(
+            lambda _pos: self._quick_add_menu(self._quick_host))
         self._qlay = QGridLayout(self._quick_host)
         self._qlay.setContentsMargins(0, 0, 0, 0)
         self._qlay.setHorizontalSpacing(QUICK_GAP)
         self._qlay.setVerticalSpacing(QUICK_GAP)
         lay.addWidget(self._quick_host)
-        self._fill_quick()
-
         self.btn_plus = self._btn(
-            "+", "添加常用程序（已安装软件 / Windows 自带程序 / 浏览文件）",
-            self._quick_add_menu)
+            "+", "添加常用程序（Windows 自带程序 / 已安装软件 / 浏览文件）",
+            lambda: self._quick_add_menu(self.btn_plus))
         lay.addWidget(self.btn_plus)
+        self._fill_quick()
+        self._build_info_bar(lay)
 
         sep2 = QWidget()
         sep2.setFixedSize(1, 18)
@@ -431,18 +620,304 @@ class DesktopDock(theme.DragMixin, QWidget):
 
     def sync_toggles(self):
         self.btn_boxes.setChecked(self.app.boxes.is_enabled())
-        self.btn_eye.setChecked(
-            bool(self.app.config.get("eye_care", {}).get("enabled", False)))
-        rr = self.app.config.get("rest_reminder", {}) or {}
-        on = bool(rr.get("enabled", False))
-        self.btn_rest.setChecked(on)
+        eye_btn = getattr(self, "_feature_btns", {}).get("eye")
+        if eye_btn is not None:
+            eye_btn.setChecked(
+                bool(self.app.config.get("eye_care", {}).get("enabled", False)))
+        rest_btn = getattr(self, "_feature_btns", {}).get("rest")
+        if rest_btn is not None:
+            rr = self.app.config.get("rest_reminder", {}) or {}
+            on = bool(rr.get("enabled", False))
+            rest_btn.setChecked(on)
+            if on:
+                rest_btn.setToolTip(
+                    "定时休息提醒已开启（每 %d 分钟弹窗提醒休息）；点击关闭"
+                    % int(rr.get("interval_min", 45)))
+            else:
+                rest_btn.setToolTip(
+                    "定时休息提醒：点击开启，按设定间隔弹窗提醒你休息眼睛和肩颈")
+
+    # ------------------------------------------------------------ 推荐功能
+    def _enabled_features(self):
+        raw = self.app.config.get("dock_features", []) or []
+        if not isinstance(raw, list):
+            return []
+        seen = set()
+        result = []
+        for fid in raw:
+            if fid in FEATURE_MAP and fid not in seen:
+                seen.add(fid)
+                result.append(fid)
+        # 按 FEATURES 定义顺序展示，避免每次重建顺序不同
+        return [f["id"] for f in FEATURES if f["id"] in seen]
+
+    def _rebuild_features(self):
+        if not hasattr(self, "feature_lay"):
+            return
+        while self.feature_lay.count():
+            item = self.feature_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._feature_btns = {}
+        enabled = self._enabled_features()
+        for fid in enabled:
+            f = FEATURE_MAP[fid]
+            tip = "%s\n（推荐功能 · 右键可移出工具条）" % f["desc"]
+            btn = self._feature_btn(f["label"], tip)
+            if fid == "search":
+                btn.clicked.connect(self.app.popup_search)
+            elif fid == "screenshot":
+                btn.clicked.connect(self.app.take_screenshot)
+            elif fid == "ai":
+                btn.clicked.connect(self.app.open_ai_chat)
+            elif fid == "mail":
+                btn.clicked.connect(self.app.open_mail)
+            elif fid == "notes":
+                btn.clicked.connect(self.app.open_editor)
+            elif fid == "eye":
+                btn.setCheckable(True)
+                btn.setChecked(bool(self.app.config.get("eye_care", {}).get(
+                    "enabled", False)))
+                btn.clicked.connect(
+                    lambda _=False, b=btn: self.app.set_eye(b.isChecked()))
+            elif fid == "rest":
+                btn.setCheckable(True)
+                rr = self.app.config.get("rest_reminder", {}) or {}
+                btn.setChecked(bool(rr.get("enabled", False)))
+                btn.clicked.connect(
+                    lambda _=False, b=btn: self.app.set_rest(b.isChecked()))
+            btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, b=btn, x=fid: self._feature_ctx_menu(b, x))
+            if fid in self._alerts:
+                btn.setProperty("alert", True)
+            self.feature_lay.addWidget(btn)
+            self._feature_btns[fid] = btn
+        self.feature_host.setVisible(bool(enabled))
+        if hasattr(self, "btn_features"):
+            self.btn_features.setToolTip(
+                "已添加 %d 个推荐功能；点击添加 / 移除（搜索、截图、AI 助手、邮箱等）"
+                % len(enabled) if enabled else
+                "添加工具条推荐功能（搜索、截图、AI 助手、邮箱等）")
+
+    def _feature_ctx_menu(self, btn, fid):
+        f = FEATURE_MAP.get(fid, {})
+        m = QMenu(self)
+        a = QAction("移出工具条：%s" % f.get("label", fid), m)
+        a.triggered.connect(lambda: self._set_feature(fid, False))
+        m.addAction(a)
+        m.exec_(btn.mapToGlobal(QPoint(0, btn.height() + 2)))
+
+    def _set_feature(self, fid, enabled):
+        current = self._enabled_features()
+        if enabled and fid not in current:
+            current.append(fid)
+        elif not enabled and fid in current:
+            current.remove(fid)
+        ordered = [f["id"] for f in FEATURES if f["id"] in current]
+        self.app.config.set("dock_features", ordered)
+        self.app.config.save()
+
+    def _features_menu(self):
+        m = QMenu(self)
+        a = QAction("推荐功能（勾选后显示在工具条上）", m)
+        a.setEnabled(False)
+        m.addAction(a)
+        m.addSeparator()
+        active = set(self._enabled_features())
+        for f in FEATURES:
+            act = QAction("%s — %s" % (f["label"], f["desc"]), m)
+            act.setCheckable(True)
+            act.setChecked(f["id"] in active)
+            act.triggered.connect(
+                lambda checked=False, fid=f["id"]: self._set_feature(fid, checked))
+            m.addAction(act)
+        m.addSeparator()
+        tip = QAction("提示：也可以右键工具条上的功能按钮将其移出", m)
+        tip.setEnabled(False)
+        m.addAction(tip)
+        m.exec_(self.btn_features.mapToGlobal(
+            QPoint(0, self.btn_features.height() + 2)))
+
+    def set_feature_alert(self, fid, on=True):
+        """动态信息提示：在对应功能按钮下方显示红色下划线。"""
         if on:
-            self.btn_rest.setToolTip(
-                "定时休息提醒已开启（每 %d 分钟弹窗提醒休息）；点击关闭"
-                % int(rr.get("interval_min", 45)))
+            self._alerts.add(fid)
         else:
-            self.btn_rest.setToolTip(
-                "定时休息提醒：点击开启，按设定间隔弹窗提醒你休息眼睛和肩颈")
+            self._alerts.discard(fid)
+        btn = getattr(self, "_feature_btns", {}).get(fid)
+        if btn is not None:
+            btn.setProperty("alert", bool(on))
+            try:
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+                btn.update()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ 万年历 / 天气
+    def _build_info_bar(self, lay):
+        sep_i = QWidget()
+        sep_i.setFixedSize(1, 18)
+        sep_i.setStyleSheet("background:%s;" % theme.BORDER)
+        lay.addSpacing(3)
+        lay.addWidget(sep_i)
+        lay.addSpacing(2)
+
+        flat_qss = (
+            "QPushButton{background:transparent;color:%s;border:none;"
+            "padding:0 4px;font-size:8pt;}"
+            "QPushButton:hover{color:%s;background:%s;}"
+            % (theme.TEXT_SEC, theme.TEXT, theme.BG_HOVER))
+
+        self.btn_weather = QPushButton("天气 …")
+        self.btn_weather.setFixedHeight(24)
+        self.btn_weather.setCursor(Qt.PointingHandCursor)
+        self.btn_weather.setToolTip("点击刷新天气或设置城市")
+        self.btn_weather.setStyleSheet(flat_qss)
+        self.btn_weather.clicked.connect(self._weather_menu)
+        lay.addWidget(self.btn_weather)
+
+        self._weather_timer = QTimer(self)
+        self._weather_timer.timeout.connect(self.refresh_weather)
+        self._reset_weather_timer()
+        self._weather_timer.start()
+        self.refresh_weather()
+
+    def _update_date_label(self):
+        d = datetime.date.today()
+        wds = "一二三四五六日"
+        self.btn_date.lb_solar.setText("%04d-%02d-%02d 周%s" % (
+            d.year, d.month, d.day, wds[d.weekday()]))
+        lunar_txt = ""
+        try:
+            info = _fmt_info(d)
+            lm = (info.get("lunar_month") or "").strip()
+            ld = (info.get("lunar_day") or "").strip()
+            if lm or ld:
+                lunar_txt = "农历%s%s" % (lm, ld)
+        except Exception:
+            lunar_txt = ""
+        self.btn_date.lb_lunar.setText(lunar_txt)
+        self.btn_date.adjustSize()
+        try:
+            self.adjustSize()
+        except Exception:
+            pass
+
+    def show_calendar(self):
+        if self._calendar_dlg is None:
+            self._calendar_dlg = LunarCalendarDialog(self)
+        dlg = self._calendar_dlg
+        dlg.reset_today()
+        pos = self.btn_date.mapToGlobal(QPoint(0, self.btn_date.height() + 4))
+        dlg.move(theme.clamp_to_screen(dlg, pos))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _weather_city(self):
+        cfg = self.app.config.get("weather")
+        if isinstance(cfg, dict):
+            return str(cfg.get("city") or "").strip()
+        return ""
+
+    def _reset_weather_timer(self):
+        cfg = self.app.config.get("weather") or {}
+        try:
+            mins = float(cfg.get("refresh_min", 30) or 30)
+        except Exception:
+            mins = 30.0
+        mins = max(5.0, min(mins, 240.0))
+        self._weather_timer.setInterval(int(mins * 60 * 1000))
+
+    def refresh_weather(self, force=False):
+        city = self._weather_city()
+        cfg = self.app.config.get("weather") or {}
+        try:
+            mins = max(5.0, min(float(cfg.get("refresh_min", 30) or 30), 240.0))
+        except Exception:
+            mins = 30.0
+        cached = weather.get_cached(city, max_age=max(60, int(mins * 60) - 5))
+        if cached and not force:
+            self._show_weather_data(cached)
+            return
+        prev = getattr(self.app, "_weather_worker", None)
+        if prev is not None:
+            try:
+                if prev.isRunning():
+                    return
+            except Exception:
+                pass
+        self.btn_weather.setText("天气 …")
+        worker = _WeatherWorker(city)
+        self.app._weather_worker = worker
+
+        def clear(worker=worker):
+            try:
+                if getattr(self.app, "_weather_worker", None) is worker:
+                    self.app._weather_worker = None
+                worker.deleteLater()
+            except Exception:
+                pass
+
+        worker.ok.connect(lambda data, c=city: self._on_weather_ok(c, data))
+        worker.fail.connect(self._on_weather_fail)
+        worker.finished.connect(clear)
+        worker.start()
+
+    def _on_weather_ok(self, city, data):
+        if city == self._weather_city():
+            self._show_weather_data(data)
+
+    def _show_weather_data(self, data):
+        city = data.get("city") or ""
+        desc = data.get("desc") or ""
+        try:
+            temp = int(data.get("temp", 0))
+            feels = int(data.get("feels", temp))
+        except Exception:
+            temp, feels = 0, 0
+        hum = data.get("humidity") or "-"
+        text = ("%s %s %d°" % (city, desc, temp)).strip()
+        self.btn_weather.setText(text)
+        self.btn_weather.setToolTip(
+            "%s · %s %d°C（体感 %d°C，湿度 %s%%）\n点击刷新天气或设置城市"
+            % (city or "当前", desc, temp, feels, hum))
+
+    def _on_weather_fail(self, msg):
+        cur = self.btn_weather.text().strip()
+        if cur in ("", "天气 …", "天气 --"):
+            self.btn_weather.setText("天气 --")
+        self.btn_weather.setToolTip("天气获取失败：%s\n点击重试或设置城市" % msg)
+
+    def _weather_menu(self):
+        m = QMenu(self)
+        a = QAction("刷新天气", m)
+        a.triggered.connect(lambda: self.refresh_weather(force=True))
+        m.addAction(a)
+        cur = self._weather_city() or "自动定位"
+        a = QAction("设置城市…（当前：%s）" % cur, m)
+        a.triggered.connect(self._set_weather_city)
+        m.addAction(a)
+        m.exec_(self.btn_weather.mapToGlobal(
+            QPoint(0, self.btn_weather.height() + 2)))
+
+    def _set_weather_city(self):
+        cur = self._weather_city()
+        city, ok = QInputDialog.getText(
+            self, "天气城市", "输入城市名（留空表示自动定位）：", text=cur)
+        if not ok:
+            return
+        cfg = self.app.config.get("weather")
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["city"] = city.strip()
+        self.app.config.set("weather", cfg)
+        self.app.config.save()
+        self.refresh_weather(force=True)
 
     def _more_menu(self):
         m = QMenu(self)
@@ -487,10 +962,28 @@ class DesktopDock(theme.DragMixin, QWidget):
                 # 顶层小窗口弹出并闪烁
                 w.hide()
                 w.deleteLater()
+        self._quick_empty_btn = None
         items = self.app.config.get("quick_launch", {}).get("items", []) or []
         n = len(items)
         self._quick_rows_count = max(1, (n + QUICK_COLS - 1) // QUICK_COLS)
         self._quick_cells = []
+        if hasattr(self, "btn_plus"):
+            self.btn_plus.setVisible(n > 0)
+        if n == 0:
+            hint = QPushButton("＋ 常用软件")
+            hint.setFixedHeight(24)
+            hint.setCursor(Qt.PointingHandCursor)
+            hint.setToolTip("点击或右键添加常用软件，也可直接拖入程序")
+            hint.setStyleSheet(
+                "QPushButton{background:transparent;color:%s;border:1px solid %s;"
+                "border-radius:%s;font-size:8pt;padding:0 10px;}"
+                "QPushButton:hover{color:%s;border-color:%s;background:%s;}"
+                % (theme.TEXT_SEC, theme.BORDER, theme.RADIUS,
+                   theme.ACCENT, theme.ACCENT, theme.BG_HOVER))
+            hint.clicked.connect(lambda: self._quick_add_menu(hint))
+            self._qlay.addWidget(hint, 0, 0)
+            self._quick_empty_btn = hint
+            return
         for i, it in enumerate(items):
             cell = _QuickCell(self, it, i, QUICK_BTN, QUICK_ICON)
             self._qlay.addWidget(cell, i // QUICK_COLS, i % QUICK_COLS)
@@ -500,6 +993,10 @@ class DesktopDock(theme.DragMixin, QWidget):
         m = QMenu()
         a = QAction("删除此快捷方式", self)
         a.triggered.connect(lambda: self._remove_quick(idx))
+        m.addAction(a)
+        m.addSeparator()
+        a = QAction("添加常用程序…", self)
+        a.triggered.connect(lambda: self._quick_add_menu(btn))
         m.addAction(a)
         m.exec_(btn.mapToGlobal(btn.rect().bottomLeft()))
 
@@ -533,45 +1030,32 @@ class DesktopDock(theme.DragMixin, QWidget):
 
     def _on_config_changed(self):
         if hasattr(self, "_qlay"):
+            self._rebuild_features()
             self._fill_quick()
             self._update_bar_height()
             self.adjustSize()
+            try:
+                pos = theme.clamp_to_screen(self, self.pos())
+                if pos != self.pos():
+                    self.move(pos)
+            except Exception:
+                pass
             self.sync_toggles()
             try:
                 self.app.on_dock_moved()
             except Exception:
                 pass
 
-    def _quick_add_menu(self):
-        """「+」：快捷添加已安装软件 / Windows 自带程序，或浏览文件添加。"""
+    def _quick_add_menu(self, anchor=None):
+        """添加常用程序：已安装软件 / Windows 自带程序 / 浏览文件。"""
+        if anchor is None or not hasattr(anchor, "mapToGlobal"):
+            anchor = self._quick_host if hasattr(self, "_quick_host") else self
         m = QMenu(self)
         items = (self.app.config.get("quick_launch", {}) or {}).get(
             "items", []) or []
         exist = {os.path.normcase(it.get("path", "")) for it in items}
 
-        # 已安装软件（自动扫描开始菜单，排除 Windows 自带工具）
-        im = QMenu("已安装软件", m)
-        a = QAction("搜索已安装软件…", im)
-        a.triggered.connect(self._quick_add_installed)
-        im.addAction(a)
-        im.addSeparator()
-        apps = installed_apps()
-        if not apps:
-            a = QAction("未检测到已安装软件", im)
-            a.setEnabled(False)
-            im.addAction(a)
-        for app in apps:
-            a = QAction(app["name"], im)
-            if os.path.normcase(app["path"]) in exist:
-                a.setText(app["name"] + "（已添加）")
-                a.setEnabled(False)
-            else:
-                a.triggered.connect(
-                    lambda _, it=app: self.app.add_quick_entries([it]))
-            im.addAction(a)
-        m.addMenu(im)
-
-        # Windows 自带常用程序
+        # Windows 自带程序放首位，子菜单较小，避免悬停弹出的大列表遮挡鼠标
         bm = QMenu("Windows 自带程序", m)
         for app in builtin_apps():
             a = QAction(app["name"], bm)
@@ -584,12 +1068,15 @@ class DesktopDock(theme.DragMixin, QWidget):
             bm.addAction(a)
         m.addMenu(bm)
 
+        # 已安装软件改为搜索选择对话框，避免超长级联菜单挡住鼠标
+        a = QAction("选择已安装软件…", m)
+        a.triggered.connect(self._quick_add_installed)
+        m.addAction(a)
         m.addSeparator()
         a = QAction("浏览程序/快捷方式文件…", m)
         a.triggered.connect(self.app.quick_add_batch)
         m.addAction(a)
-        m.exec_(self.btn_plus.mapToGlobal(
-            QPoint(0, self.btn_plus.height() + 2)))
+        m.exec_(anchor.mapToGlobal(QPoint(0, anchor.height() + 2)))
 
     def _quick_add_installed(self):
         items = (self.app.config.get("quick_launch", {}) or {}).get(

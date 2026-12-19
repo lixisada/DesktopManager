@@ -2,7 +2,7 @@
 """桌面管家主应用：托盘、主控制台调度、各模块协调、设置窗口。"""
 import sys
 import os
-from PyQt5.QtCore import Qt, QTimer, QTime
+from PyQt5.QtCore import Qt, QTimer, QTime, QEvent, QObject
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (QSystemTrayIcon, QMenu, QAction, QDialog, QLabel,
                              QVBoxLayout, QHBoxLayout, QPushButton,
@@ -26,6 +26,22 @@ from modules.boxes import BoxManager
 from modules.update_ui import UpdateManager
 from modules.ai_chat import AIChatWindow
 from modules.mail_ui import MailWindow
+
+
+class _OpacityFilter(QObject):
+    """窗口显示时自动套用全局透明度（含后打开的对话框）。"""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Show:
+            try:
+                self.app._style_window_opacity(obj)
+            except Exception:
+                pass
+        return False
 
 
 class SettingsDialog(theme.DragMixin, QDialog):
@@ -170,6 +186,29 @@ class SettingsDialog(theme.DragMixin, QDialog):
         self.cb_rounded.setText("圆角窗口（默认直角）")
         self.cb_rounded.setChecked(bool(config.get("rounded", False)))
         af.addRow(self.cb_rounded)
+        opw = QWidget()
+        opw.setStyleSheet("background:transparent;")
+        oh = QHBoxLayout(opw)
+        oh.setContentsMargins(0, 0, 0, 0)
+        oh.setSpacing(8)
+        self.sl_win_op = QSlider(Qt.Horizontal)
+        self.sl_win_op.setRange(35, 100)
+        self.sl_win_op.setMinimumWidth(120)
+        try:
+            op_val = int(round(float(config.get("opacity", 1.0)) * 100))
+        except Exception:
+            op_val = 100
+        op_val = max(35, min(100, op_val))
+        self.sl_win_op.setValue(op_val)
+        self.lb_win_op = QLabel("%d%%" % op_val)
+        self.lb_win_op.setFixedWidth(38)
+        self.lb_win_op.setStyleSheet('color:%s;font-family:"%s";font-size:9pt;'
+                                     % (theme.TEXT_SEC, theme.FONT))
+        self.sl_win_op.valueChanged.connect(
+            lambda x: self.lb_win_op.setText("%d%%" % x))
+        oh.addWidget(self.sl_win_op, 1)
+        oh.addWidget(self.lb_win_op)
+        af.addRow("窗口透明度", opw)
         tip = QLabel("切换皮肤、圆角或日/夜间模式均即时生效，无需重启；跟随系统会随 Windows 深浅色自动切换")
         tip.setWordWrap(True)
         tip.setStyleSheet("color:%s;font-size:8pt;background:transparent;"
@@ -408,6 +447,7 @@ class SettingsDialog(theme.DragMixin, QDialog):
         config.data["skin"] = new_skin
         config.data["rounded"] = new_rounded
         config.data["day_night"] = new_dn
+        config.data["opacity"] = self.sl_win_op.value() / 100.0
         config.save()
         win_api.set_autostart(self.cb_autostart.isChecked(), self.app.exe_path())
         self.app.apply_all()
@@ -430,6 +470,15 @@ class DesktopManagerApp:
                           bool(config.get("rounded", False)), mode=mode)
         qapp.setWindowIcon(icons.app_icon())
         self.config = config
+        self._feature_alerts = set()
+        self._weather_worker = None
+        try:
+            self._window_opacity = max(0.35, min(
+                1.0, float(config.get("opacity", 1.0))))
+        except Exception:
+            self._window_opacity = 1.0
+        self._opacity_filter = _OpacityFilter(self)
+        qapp.installEventFilter(self._opacity_filter)
         # 若系统桌面图标被隐藏（HideIcons=1），启动时自动恢复显示
         try:
             win_api.ensure_desktop_icons(True)
@@ -486,6 +535,11 @@ class DesktopManagerApp:
         self.notify("正在安装更新", "桌面管家会自动重启为新版本，请稍候…")
         QTimer.singleShot(400, self.quit)
 
+    def _create_mail_window(self):
+        return MailWindow(
+            config, notify=self.notify_mail,
+            width_provider=lambda: self.dock.width() if getattr(self, "dock", None) else 0)
+
     def _build_modules(self):
         self.search = SearchWindow(config)
         self.eye = EyeCareOverlay(config)
@@ -493,7 +547,8 @@ class DesktopManagerApp:
         self.rest = RestReminder(config)
         self.editor = EditorWindow(config)
         self.ai_chat = AIChatWindow(config)
-        self.mail = MailWindow(config, notify=self.notify)
+        self.ai_chat.answer_ready.connect(self._on_ai_answer_ready)
+        self.mail = self._create_mail_window()
         self.launch_panel = LaunchPanel(config)
         self.boxes = BoxManager(config)
 
@@ -564,7 +619,57 @@ class DesktopManagerApp:
         self.act_eye.setChecked(config.get("eye_care", {}).get("enabled", False))
         self.rest.apply_config()
         self.act_rest.setChecked(config.get("rest_reminder", {}).get("enabled", False))
+        self.apply_opacity()
         self.dock.sync_toggles()
+
+    def _style_window_opacity(self, w, op=None):
+        try:
+            if not isinstance(w, QWidget) or not w.isWindow():
+                return
+            flags = w.windowFlags()
+            if (flags & Qt.WindowType_Mask) in (Qt.Popup, Qt.ToolTip):
+                return
+            cls = type(w).__name__.lower()
+            name = (w.objectName() or "").lower()
+            if any(k in cls or k in name for k in
+                   ("screenshot", "eyecare", "eye_overlay", "overlay")):
+                return
+            if op is None:
+                op = getattr(self, "_window_opacity", 1.0)
+            op = max(0.35, min(1.0, float(op)))
+            if abs(float(w.windowOpacity()) - op) > 0.005:
+                w.setWindowOpacity(op)
+        except Exception:
+            pass
+
+    def apply_opacity(self):
+        try:
+            op = max(0.35, min(1.0, float(config.get("opacity", 1.0))))
+        except Exception:
+            op = 1.0
+        self._window_opacity = op
+        for w in self.qapp.topLevelWidgets():
+            self._style_window_opacity(w, op)
+
+    def _mark_feature_alert(self, fid, on=True):
+        if on:
+            self._feature_alerts.add(fid)
+        else:
+            self._feature_alerts.discard(fid)
+        dock = getattr(self, "dock", None)
+        if dock is not None:
+            try:
+                dock.set_feature_alert(fid, on)
+            except Exception:
+                pass
+
+    def _on_ai_answer_ready(self):
+        self._mark_feature_alert("ai", True)
+
+    def notify_mail(self, title, msg):
+        if title == "新邮件":
+            self._mark_feature_alert("mail", True)
+        self.notify(title, msg)
 
     # ---- 主界面 ----
     def toggle_dock(self):
@@ -610,6 +715,8 @@ class DesktopManagerApp:
         old_dock.hide()
         new_dock = DesktopDock(self)
         self.dock = new_dock
+        for fid in list(self._feature_alerts):
+            new_dock.set_feature_alert(fid, True)
         new_dock.setGeometry(dock_geo)
         if dock_visible:
             new_dock.show()
@@ -684,6 +791,7 @@ class DesktopManagerApp:
         except Exception:
             pass
         self.ai_chat = AIChatWindow(config, history=ai_history)
+        self.ai_chat.answer_ready.connect(self._on_ai_answer_ready)
         if ai_vis:
             self.ai_chat.setGeometry(ai_geo)
             if ai_min:
@@ -702,7 +810,7 @@ class DesktopManagerApp:
             old_mail.shutdown()
         except Exception:
             pass
-        self.mail = MailWindow(config, notify=self.notify)
+        self.mail = self._create_mail_window()
         if m_vis:
             self.mail.setGeometry(m_geo)
             self.mail._placed = True
@@ -838,12 +946,14 @@ class DesktopManagerApp:
         self.editor.show_panel(anchors, default_width=self.dock.width())
 
     def open_ai_chat(self):
+        self._mark_feature_alert("ai", False)
         if self.ai_chat.isMinimized():
             self.ai_chat.showNormal()
         self.ai_chat.show()
         self.place_child(self.ai_chat)
 
     def open_mail(self):
+        self._mark_feature_alert("mail", False)
         self.mail.open_panel()
 
     def open_settings(self):
@@ -918,6 +1028,11 @@ class DesktopManagerApp:
             pass
         try:
             self.mail.shutdown()
+        except Exception:
+            pass
+        try:
+            from modules.quick_launch import shutdown_scan_workers
+            shutdown_scan_workers()
         except Exception:
             pass
         # 真正退出（非在线更新）时：把抽屉里的文件还原回桌面，并确保

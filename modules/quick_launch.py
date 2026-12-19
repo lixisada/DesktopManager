@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """快捷启动面板：常驻窗口，可拖动；支持批量多选添加程序/文件。"""
 import os
-from PyQt5.QtCore import Qt, QSize
+from PyQt5.QtCore import Qt, QSize, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QWidget, QGridLayout, QToolButton, QLabel,
                              QVBoxLayout, QHBoxLayout, QPushButton, QMenu,
                              QAction, QFileDialog, QInputDialog, QLineEdit,
@@ -75,13 +75,13 @@ _WIN_BUILTIN_NAMES = {
 }
 
 _INSTALLED_CACHE = None
+_ICON_CACHE = {}
+_SCAN_WORKERS = []
+_ACTIVE_SCAN = None
 
 
-def installed_apps(force=False):
-    """扫描开始菜单，返回已安装的第三方软件 [{name, path}]（排除 Windows 自带工具）。"""
-    global _INSTALLED_CACHE
-    if _INSTALLED_CACHE is not None and not force:
-        return list(_INSTALLED_CACHE)
+def scan_installed_apps():
+    """真正执行开始菜单扫描（可在后台线程调用，不读写界面）。"""
     seen = set()
     out = []
     for base in win_api.get_start_menu_dirs():
@@ -104,8 +104,73 @@ def installed_apps(force=False):
             seen.add(low)
             out.append({"name": name, "path": lnk})
     out.sort(key=lambda x: x["name"].lower())
-    _INSTALLED_CACHE = out
-    return list(out)
+    return out
+
+
+class _InstalledScanWorker(QThread):
+    """后台扫描已安装软件，避免点击“+”或打开选择窗口时界面卡顿。"""
+    ok = pyqtSignal(object)
+
+    def run(self):
+        global _INSTALLED_CACHE
+        try:
+            apps = scan_installed_apps()
+        except Exception:
+            apps = []
+        _INSTALLED_CACHE = apps
+        self.ok.emit(apps)
+
+
+def _start_scan_worker(on_done=None):
+    """启动（或复用）后台扫描线程；完成后自动清理，不阻塞界面。"""
+    global _ACTIVE_SCAN
+    w = _ACTIVE_SCAN
+    if w is not None:
+        try:
+            if w.isRunning():
+                if on_done is not None:
+                    w.ok.connect(on_done)
+                return w
+        except Exception:
+            pass
+    w = _InstalledScanWorker()
+    _SCAN_WORKERS.append(w)
+    _ACTIVE_SCAN = w
+    if on_done is not None:
+        w.ok.connect(on_done)
+
+    def _done():
+        global _ACTIVE_SCAN
+        if _ACTIVE_SCAN is w:
+            _ACTIVE_SCAN = None
+        try:
+            _SCAN_WORKERS.remove(w)
+        except ValueError:
+            pass
+        w.deleteLater()
+
+    w.finished.connect(_done)
+    w.start()
+    return w
+
+
+def prewarm_installed_apps():
+    """程序启动后在后台预扫描一次，后续打开添加窗口可立即显示。"""
+    if _INSTALLED_CACHE is None:
+        try:
+            _start_scan_worker(None)
+        except Exception:
+            pass
+
+
+def shutdown_scan_workers(timeout_ms=800):
+    """退出程序前等待后台扫描线程结束，避免线程被销毁导致异常退出。"""
+    for w in list(_SCAN_WORKERS):
+        try:
+            if w.isRunning():
+                w.wait(timeout_ms)
+        except Exception:
+            pass
 
 
 class AppPickerDialog(theme.DragMixin, QDialog):
@@ -121,6 +186,11 @@ class AppPickerDialog(theme.DragMixin, QDialog):
         self._existing = {os.path.normcase((p or "").strip())
                           for p in (existing_paths or [])}
         self._items = []
+        self._scanning = False
+        self._icon_queue = []
+        self._icon_timer = QTimer(self)
+        self._icon_timer.setInterval(0)
+        self._icon_timer.timeout.connect(self._load_icon_batch)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 12, 16, 14)
@@ -215,20 +285,42 @@ class AppPickerDialog(theme.DragMixin, QDialog):
 
     def _load(self, apps):
         if apps is None:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                apps = installed_apps()
-            finally:
-                QApplication.restoreOverrideCursor()
+            if _INSTALLED_CACHE is not None:
+                apps = list(_INSTALLED_CACHE)
+            else:
+                # 后台扫描，窗口立即显示，不再阻塞界面
+                self._scanning = True
+                self.lb_count.setText("正在扫描已安装软件…")
+                self.search.setEnabled(False)
+                tip = QListWidgetItem("正在扫描已安装软件，请稍候…")
+                tip.setFlags(Qt.NoItemFlags)
+                self.list.addItem(tip)
+                _start_scan_worker(self._on_scan_done)
+                return
+        self._populate(apps)
+
+    def _on_scan_done(self, apps):
+        try:
+            if not self.isVisible():
+                return
+            self._populate(apps)
+        except RuntimeError:
+            pass
+
+    def _populate(self, apps):
+        self._icon_timer.stop()
+        self._scanning = False
+        self.search.setEnabled(True)
+        self.list.clear()
         self._items = []
+        self._icon_queue = []
         for app in apps or []:
             name = (app.get("name") or "").strip()
             path = (app.get("path") or "").strip()
             if not name or not path:
                 continue
             added = os.path.normcase(path) in self._existing
-            it = QListWidgetItem(high_res_file_icon(path, 22),
-                                 name + ("（已添加）" if added else ""))
+            it = QListWidgetItem(name + ("（已添加）" if added else ""))
             it.setData(Qt.UserRole, path)
             it.setToolTip(path)
             it.setSizeHint(QSize(0, 34))
@@ -236,14 +328,47 @@ class AppPickerDialog(theme.DragMixin, QDialog):
                 it.setFlags(it.flags() & ~Qt.ItemIsEnabled & ~Qt.ItemIsSelectable)
             self.list.addItem(it)
             self._items.append(it)
+            self._icon_queue.append((it, path))
         self._filter(self.search.text())
         for idx, it in enumerate(self._items):
             if it.flags() & Qt.ItemIsEnabled:
                 self.list.setCurrentRow(idx)
                 break
+        if self._icon_queue:
+            self._icon_timer.start()
         self.search.setFocus()
 
+    def _load_icon_batch(self):
+        # 图标分批懒加载，避免一次性提取上百个图标造成卡顿
+        try:
+            if not self.isVisible():
+                self._icon_timer.stop()
+                return
+            for _ in range(8):
+                if not self._icon_queue:
+                    self._icon_timer.stop()
+                    return
+                it, path = self._icon_queue.pop(0)
+                key = os.path.normcase(path)
+                icon = _ICON_CACHE.get(key)
+                if icon is None:
+                    try:
+                        icon = high_res_file_icon(path, 22)
+                    except Exception:
+                        icon = None
+                    if icon is not None:
+                        _ICON_CACHE[key] = icon
+                if icon is not None:
+                    try:
+                        it.setIcon(icon)
+                    except RuntimeError:
+                        return
+        except RuntimeError:
+            self._icon_timer.stop()
+
     def _filter(self, text):
+        if self._scanning:
+            return
         words = [w for w in (text or "").strip().lower().split() if w]
         visible = 0
         for it in self._items:
@@ -465,26 +590,10 @@ class LaunchPanel(theme.DragMixin, QWidget):
         items = self.config.get("quick_launch", {}).get("items", []) or []
         exist = {os.path.normcase(it.get("path", "")) for it in items}
 
-        im = QMenu("已安装软件", m)
-        a0 = QAction("搜索已安装软件…", self)
+        # 已安装软件数量多，改为打开异步搜索选择窗口，避免构建巨型菜单卡顿
+        a0 = QAction("选择已安装软件…", self)
         a0.triggered.connect(self._add_installed_picker)
-        im.addAction(a0)
-        im.addSeparator()
-        apps = installed_apps()
-        if not apps:
-            a0 = QAction("未检测到已安装软件", im)
-            a0.setEnabled(False)
-            im.addAction(a0)
-        for app in apps:
-            a = QAction(app["name"], im)
-            if os.path.normcase(app["path"]) in exist:
-                a.setText(app["name"] + "（已添加）")
-                a.setEnabled(False)
-            else:
-                a.triggered.connect(
-                    lambda _, it=app: self._add_builtin(it))
-            im.addAction(a)
-        m.addMenu(im)
+        m.addAction(a0)
 
         bm = QMenu("Windows 自带常用程序", m)
         for app in builtin_apps():

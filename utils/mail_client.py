@@ -4,7 +4,6 @@
 邮箱密码/授权码通过 Windows 凭据管理器保存（DesktopManager/Mail/<账号ID>）。
 """
 import base64
-import email
 import imaplib
 import mimetypes
 import re
@@ -20,6 +19,7 @@ from email.utils import (formataddr, formatdate, getaddresses, make_msgid,
                          parsedate_to_datetime)
 
 from utils import secret_store
+from utils.version import APP_VERSION
 
 MAIL_TIMEOUT = 20
 SMTP_TIMEOUT = 25
@@ -131,32 +131,6 @@ def decode_mutf7(s):
     return "".join(out)
 
 
-def encode_mutf7(s):
-    """把文件夹名编码为 IMAP modified UTF-7。"""
-    res = []
-    buf = []
-
-    def flush():
-        if not buf:
-            return
-        raw = "".join(buf).encode("utf-16-be")
-        b64 = base64.b64encode(raw).decode("ascii").rstrip("=").replace("/", ",")
-        res.append("&" + b64 + "-")
-        buf.clear()
-
-    for ch in s:
-        if ch == "&":
-            flush()
-            res.append("&-")
-        elif 0x20 <= ord(ch) <= 0x7E:
-            flush()
-            res.append(ch)
-        else:
-            buf.append(ch)
-    flush()
-    return "".join(res)
-
-
 def decode_mime_header(value):
     if value is None:
         return ""
@@ -225,8 +199,9 @@ def _imap_connect(account, password):
             if "ID" not in imaplib.Commands:
                 imaplib.Commands["ID"] = ("AUTH",)
             conn._simple_command(
-                "ID", '("name" "DesktopManager" "version" "2.4.1" '
-                      '"vendor" "DesktopManager")')
+                "ID",
+                '("name" "DesktopManager" "version" "%s" "vendor" "DesktopManager")'
+                % APP_VERSION)
         except Exception:
             pass
         return conn
