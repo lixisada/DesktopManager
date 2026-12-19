@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
         "system_prompt": "",
         "temperature": 0.7,
         "max_tokens": 2048,
+        "web_search": True,
     },
     "update": {
         "enabled": True,

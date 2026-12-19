@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """AI 助手：OpenAI 兼容模型配置 + 流式对话面板。"""
 import html
+import os
 import re
 import threading
 from urllib.parse import urlparse
@@ -9,9 +10,10 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (QApplication, QWidget, QDialog, QLabel, QPushButton,
                              QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox,
-                             QLineEdit, QTextBrowser, QPlainTextEdit)
+                             QLineEdit, QTextBrowser, QPlainTextEdit,
+                             QFileDialog)
 
-from utils import ai_client, secret_store, theme
+from utils import ai_client, doc_reader, secret_store, theme, web_search
 
 AI_PRESETS = [
     ("DeepSeek（推荐）", "https://api.deepseek.com/v1", "deepseek-chat"),
@@ -19,6 +21,9 @@ AI_PRESETS = [
     ("通义千问（DashScope 兼容）",
      "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
     ("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash"),
+    ("阿里云百炼 Token Plan",
+     "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+     "qwen3.7-plus"),
     ("Ollama 本地", "http://localhost:11434/v1", "qwen2.5:7b"),
     ("自定义", "", ""),
 ]
@@ -129,12 +134,13 @@ def markdown_to_html(text):
 
 class _ChatWorker(QThread):
     delta = pyqtSignal(str)
+    status = pyqtSignal(str)
     ok = pyqtSignal()
     fail = pyqtSignal(str)
     cancelled = pyqtSignal()
 
     def __init__(self, base_url, api_key, model, messages, system_prompt="",
-                 temperature=0.7, max_tokens=0):
+                 temperature=0.7, max_tokens=0, web_enabled=False, query=""):
         super().__init__()
         self.base_url = base_url
         self.api_key = api_key
@@ -143,6 +149,8 @@ class _ChatWorker(QThread):
         self.system_prompt = system_prompt or ""
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.web_enabled = bool(web_enabled)
+        self.query = query or ""
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -153,7 +161,30 @@ class _ChatWorker(QThread):
             msgs = []
             if self.system_prompt.strip():
                 msgs.append({"role": "system", "content": self.system_prompt.strip()})
+            if self.web_enabled and self.query.strip():
+                self.status.emit("正在联网搜索…")
+                try:
+                    results = web_search.search_and_collect(
+                        self.query, limit=6, fetch_top=3)
+                    ctx = web_search.build_context(results)
+                except Exception as e:
+                    self.fail.emit("联网搜索失败：%s（可关闭输入框下方「联网」后重试）"
+                                   % e)
+                    return
+                if ctx:
+                    msgs.append({
+                        "role": "system",
+                        "content": (
+                            "当前时间：%s。\n你已开启联网查询，下面是刚刚通过搜索引擎"
+                            "获取的实时网页结果。请优先基于这些结果回答用户问题，"
+                            "引用信息时标注来源编号与链接；如果这些结果没有覆盖用户"
+                            "询问的时间范围或内容，请如实说明，不要编造。\n\n%s"
+                            % (web_search.now_text(), ctx)),
+                    })
+            if self._cancel.is_set():
+                raise ai_client.AICancelled()
             msgs.extend(self.messages)
+            self.status.emit("正在思考…")
             for chunk in ai_client.iter_chat_stream(
                     self.base_url, self.api_key, self.model, msgs,
                     temperature=self.temperature, max_tokens=self.max_tokens,
@@ -412,8 +443,10 @@ class AIChatWindow(theme.DragMixin, QWidget):
         self._run_id = 0
         self._running = False
         self._dirty = False
+        self._attachments = []
 
         self.setWindowTitle("AI 助手")
+        self.setAcceptDrops(True)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
                             Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -462,6 +495,25 @@ class AIChatWindow(theme.DragMixin, QWidget):
             % (theme.BG_INPUT, theme.TEXT, theme.BORDER, theme.FONT, theme.ACCENT))
         v.addWidget(self.view, 1)
 
+        # 附件栏：显示已读取的文件，可一键移除
+        self.attach_row = QHBoxLayout()
+        self.attach_row.setSpacing(6)
+        self.lb_attach = QLabel("")
+        self.lb_attach.setWordWrap(True)
+        self.lb_attach.setStyleSheet(
+            "color:%s;font-family:'%s';font-size:8.5pt;background:transparent;"
+            % (theme.TEXT_SEC, theme.FONT))
+        self.attach_row.addWidget(self.lb_attach, 1)
+        self.btn_rm_attach = QPushButton("移除附件")
+        self.btn_rm_attach.setFixedHeight(24)
+        self.btn_rm_attach.setCursor(Qt.PointingHandCursor)
+        self.btn_rm_attach.setStyleSheet(self._ghost_qss())
+        self.btn_rm_attach.clicked.connect(self.clear_attachments)
+        self.attach_row.addWidget(self.btn_rm_attach)
+        v.addLayout(self.attach_row)
+        self.lb_attach.hide()
+        self.btn_rm_attach.hide()
+
         self.input = _ChatInput()
         self.input.setPlaceholderText("输入消息，Enter 发送，Shift+Enter 换行")
         self.input.setFixedHeight(74)
@@ -474,6 +526,25 @@ class AIChatWindow(theme.DragMixin, QWidget):
         v.addWidget(self.input)
 
         foot = QHBoxLayout()
+        foot.setSpacing(6)
+        self.btn_attach = self._small_btn("上传文件", self.pick_files)
+        self.btn_attach.setToolTip("选择要阅读的文件（文本 / 代码 / DOCX / XLSX / PPTX）")
+        foot.addWidget(self.btn_attach)
+        self.btn_web = QPushButton("联网")
+        self.btn_web.setCheckable(True)
+        self.btn_web.setFixedHeight(26)
+        self.btn_web.setCursor(Qt.PointingHandCursor)
+        self.btn_web.setToolTip("开启后先联网搜索再回答；搜索关键词会发送给 Bing")
+        self.btn_web.setChecked(bool((self.config.get("ai") or {}).get("web_search", True)))
+        self.btn_web.setStyleSheet(
+            "QPushButton{background:transparent;color:%s;border:1px solid %s;"
+            "padding:2px 10px;font-family:'%s';font-size:8.5pt;}"
+            "QPushButton:hover{border-color:%s;}"
+            "QPushButton:checked{background:%s;color:#fff;border-color:%s;}"
+            % (theme.TEXT_SEC, theme.BORDER, theme.FONT, theme.BORDER_LIGHT,
+               theme.ACCENT, theme.ACCENT))
+        self.btn_web.clicked.connect(self._on_web_toggled)
+        foot.addWidget(self.btn_web)
         self.lb_status = QLabel("")
         self.lb_status.setStyleSheet("color:%s;font-family:'%s';font-size:8.5pt;"
                                      "background:transparent;"
@@ -531,6 +602,97 @@ class AIChatWindow(theme.DragMixin, QWidget):
         dlg.exec_()
         self.refresh_model_label()
 
+    def _on_web_toggled(self, checked):
+        ai = self.config.get("ai")
+        if not isinstance(ai, dict):
+            ai = {}
+            self.config.set("ai", ai)
+        ai["web_search"] = bool(checked)
+        self.config.save()
+
+    def pick_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择要阅读的文件", "",
+            "支持的文件 (*.txt *.md *.markdown *.json *.csv *.tsv *.log *.py "
+            "*.js *.ts *.html *.htm *.xml *.yaml *.yml *.ini *.cfg *.conf "
+            "*.bat *.cmd *.ps1 *.sql *.css *.docx *.xlsx *.pptx);;所有文件 (*.*)")
+        if paths:
+            self.add_attachments(paths)
+
+    def add_attachments(self, paths):
+        if self._running:
+            self.lb_status.setText("正在生成，请先停止后再添加文件")
+            return
+        errors = []
+        added = 0
+        for path in paths:
+            if len(self._attachments) >= 5:
+                errors.append("一次最多附加 5 个文件")
+                break
+            full = os.path.abspath(path)
+            if any(a["path"] == full for a in self._attachments):
+                continue
+            try:
+                info = doc_reader.extract_text(full, max_chars=15000)
+            except doc_reader.DocError as e:
+                errors.append("%s：%s" % (os.path.basename(full), e))
+                continue
+            except Exception as e:
+                errors.append("%s：读取失败（%s）" % (os.path.basename(full), e))
+                continue
+            total_chars = sum(len(a["text"]) for a in self._attachments)
+            remain = 36000 - total_chars
+            if remain <= 0:
+                errors.append("附件总内容已达上限，未添加 %s" % os.path.basename(full))
+                break
+            text = info["text"]
+            truncated = info["truncated"]
+            if len(text) > remain:
+                text = text[:remain] + "\n…（附件总长度限制，已截断）"
+                truncated = True
+            self._attachments.append({
+                "path": full,
+                "name": os.path.basename(full),
+                "text": text,
+                "chars": info["chars"],
+                "truncated": truncated,
+            })
+            added += 1
+        self._update_attach_bar()
+        if errors:
+            self.lb_status.setText("；".join(errors)[:200])
+        elif added:
+            self.lb_status.setText("文件内容已读取，发送消息时一并交给模型")
+
+    def clear_attachments(self):
+        self._attachments.clear()
+        self._update_attach_bar()
+
+    def _update_attach_bar(self):
+        if self._attachments:
+            names = "、".join(
+                "%s（%d字%s）" % (a["name"], a["chars"],
+                                 "，已截断" if a["truncated"] else "")
+                for a in self._attachments)
+            self.lb_attach.setText("已附加：" + names)
+            self.lb_attach.setToolTip("\n".join(a["path"] for a in self._attachments))
+            self.lb_attach.show()
+            self.btn_rm_attach.show()
+        else:
+            self.lb_attach.hide()
+            self.btn_rm_attach.hide()
+
+    def dragEnterEvent(self, e):
+        md = e.mimeData()
+        if md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.add_attachments(paths)
+            e.acceptProposedAction()
+
     def on_action(self):
         if self._running:
             self.stop_generation()
@@ -541,7 +703,7 @@ class AIChatWindow(theme.DragMixin, QWidget):
         if self._running:
             return
         text = self.input.toPlainText().strip()
-        if not text:
+        if not text and not self._attachments:
             return
         ai = self.config.get("ai") or {}
         base_url = str(ai.get("base_url") or "").strip()
@@ -551,7 +713,30 @@ class AIChatWindow(theme.DragMixin, QWidget):
             return
 
         key = secret_store.get_api_key()
-        self.messages.append({"role": "user", "content": text})
+        api_content = text
+        display = text
+        if self._attachments:
+            att_blocks = []
+            att_labels = []
+            for att in self._attachments:
+                att_blocks.append("=== 文件：%s ===\n%s\n=== 文件结束 ==="
+                                  % (att["name"], att["text"]))
+                att_labels.append("[附件：%s，%d 字%s]"
+                                  % (att["name"], att["chars"],
+                                     "，已截断" if att["truncated"] else ""))
+            if not api_content.strip():
+                api_content = "请阅读以下文件并回答或概括主要内容。"
+            api_content += "\n\n以下是用户上传的文件内容：\n" + "\n\n".join(att_blocks)
+            display = ((text + "\n\n") if text else "") + "\n".join(att_labels)
+            self._attachments.clear()
+            self._update_attach_bar()
+
+        web_enabled = bool(self.btn_web.isChecked())
+        self.messages.append({
+            "role": "user",
+            "content": api_content,
+            "display": display,
+        })
         self.messages.append({"role": "assistant", "content": ""})
         self.input.clear()
         self._dirty = True
@@ -561,23 +746,34 @@ class AIChatWindow(theme.DragMixin, QWidget):
         rid = self._run_id
         self._running = True
         self.input.setEnabled(False)
+        self.btn_attach.setEnabled(False)
         self.btn_action.setText("停止")
         self.btn_action.setEnabled(True)
-        self.lb_status.setText("正在思考…")
+        if web_enabled and text:
+            self.lb_status.setText("正在联网搜索…")
+        else:
+            self.lb_status.setText("正在思考…")
 
         history = [dict(m) for m in self.messages[:-1]]
         worker = _ChatWorker(
             base_url, key, model, history,
             system_prompt=str(ai.get("system_prompt") or ""),
             temperature=ai.get("temperature", 0.7),
-            max_tokens=ai.get("max_tokens", 0))
+            max_tokens=ai.get("max_tokens", 0),
+            web_enabled=web_enabled,
+            query=text)
         self._worker = worker
         worker.delta.connect(lambda chunk, r=rid: self._on_delta(r, chunk))
+        worker.status.connect(lambda msg, r=rid: self._on_status(r, msg))
         worker.ok.connect(lambda r=rid: self._finish(r))
         worker.fail.connect(lambda msg, r=rid: self._finish(r, msg))
         worker.cancelled.connect(lambda r=rid: self._finish(r, "", cancelled=True))
         worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
         worker.start()
+
+    def _on_status(self, run_id, text):
+        if run_id == self._run_id and self._running:
+            self.lb_status.setText(text)
 
     def stop_generation(self):
         if self._worker is not None:
@@ -626,6 +822,7 @@ class AIChatWindow(theme.DragMixin, QWidget):
             self.lb_status.setText("生成完成")
         self._render()
         self.input.setEnabled(True)
+        self.btn_attach.setEnabled(True)
         self.btn_action.setText("发送")
         self.btn_action.setEnabled(True)
         self.input.setFocus()
@@ -635,6 +832,8 @@ class AIChatWindow(theme.DragMixin, QWidget):
             self.lb_status.setText("正在生成，请先点击「停止」后再清空")
             return
         self.messages.clear()
+        self._attachments.clear()
+        self._update_attach_bar()
         self.lb_status.setText("")
         self._render()
 
@@ -660,7 +859,9 @@ class AIChatWindow(theme.DragMixin, QWidget):
             blocks = []
             for msg in self.messages:
                 role = msg.get("role")
-                content = msg.get("content") or ""
+                content = msg.get("display")
+                if content is None:
+                    content = msg.get("content") or ""
                 who = "你" if role == "user" else "助手"
                 accent = theme.ACCENT if role == "user" else theme.TEXT_SEC
                 if role == "assistant" and not content:
@@ -687,12 +888,16 @@ class AIChatWindow(theme.DragMixin, QWidget):
                 "<p style='color:%s;'>你好，我是桌面管家内置的 AI 助手。</p>"
                 "<p style='color:%s;'>点击右上角「模型设置」填写接口地址、"
                 "模型名称和 API Key 后即可开始对话。支持 DeepSeek、OpenAI、"
-                "通义千问、智谱以及本地 Ollama 等 OpenAI 兼容服务。</p>"
-                "<p style='color:%s;font-size:8.5pt;'>提示：对话仅在你与所配置的"
-                "模型服务之间传输，不会上传到桌面管家的任何服务器。</p>"
+                "通义千问、阿里云 Token Plan、智谱以及本地 Ollama 等 OpenAI 兼容服务。</p>"
+                "<p style='color:%s;'>输入框下方可开启「联网」查询最新信息，或点击"
+                "「上传文件」/拖拽文件到窗口，让我阅读文本、代码、Word(.docx)、"
+                "Excel(.xlsx) 和 PPT(.pptx) 内容。</p>"
+                "<p style='color:%s;font-size:8.5pt;'>提示：对话与上传的文件内容仅在"
+                "你与所配置的模型服务之间传输；开启联网时搜索关键词会发送给 Bing，"
+                "不会上传到桌面管家的任何服务器。</p>"
                 "</body></html>"
-                % (theme.TEXT, theme.FONT, theme.TEXT, theme.TEXT_SEC,
-                   theme.TEXT_SEC))
+                % (theme.TEXT, theme.FONT, theme.TEXT, theme.TEXT,
+                   theme.TEXT, theme.TEXT_SEC))
 
     def paintEvent(self, e):
         p = QPainter(self)
