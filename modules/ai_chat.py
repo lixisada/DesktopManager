@@ -1,0 +1,699 @@
+# -*- coding: utf-8 -*-
+"""AI 助手：OpenAI 兼容模型配置 + 流式对话面板。"""
+import html
+import re
+import threading
+from urllib.parse import urlparse
+
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
+from PyQt5.QtGui import QPainter
+from PyQt5.QtWidgets import (QApplication, QWidget, QDialog, QLabel, QPushButton,
+                             QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox,
+                             QLineEdit, QTextBrowser, QPlainTextEdit)
+
+from utils import ai_client, secret_store, theme
+
+AI_PRESETS = [
+    ("DeepSeek（推荐）", "https://api.deepseek.com/v1", "deepseek-chat"),
+    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    ("通义千问（DashScope 兼容）",
+     "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+    ("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash"),
+    ("Ollama 本地", "http://localhost:11434/v1", "qwen2.5:7b"),
+    ("自定义", "", ""),
+]
+
+
+def _md_inline(text):
+    s = html.escape(text)
+    codes = []
+
+    def _code(m):
+        codes.append(m.group(1))
+        return "\x00C%d\x00" % (len(codes) - 1)
+
+    s = re.sub(r"`([^`\n]+)`", _code, s)
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+               r'<a href="\2" style="color:%s;">\1</a>' % theme.ACCENT, s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", s)
+    for i, code in enumerate(codes):
+        # 此时 s 已经过 html.escape，code 内的特殊字符无需再次转义
+        s = s.replace("\x00C%d\x00" % i, "<code>%s</code>" % code)
+    return s
+
+
+def markdown_to_html(text):
+    """轻量 Markdown → HTML，满足聊天面板常见格式（适配 Qt 5.9）。"""
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = []
+    para = []
+    code = []
+    in_code = False
+    list_tag = ""
+    list_items = []
+
+    def flush_para():
+        if para:
+            out.append('<p style="margin:0 0 7px 0;line-height:160%%;">%s</p>'
+                       % "<br>".join(_md_inline(x) for x in para))
+            para.clear()
+
+    def flush_list():
+        nonlocal list_tag
+        if list_items:
+            out.append("<%s style=\"margin:0 0 7px 0;\">%s</%s>"
+                       % (list_tag, "".join("<li>%s</li>" % _md_inline(x)
+                                            for x in list_items), list_tag))
+            list_items.clear()
+        list_tag = ""
+
+    def flush_code():
+        if code:
+            out.append('<pre style="font-family:\'%s\';font-size:9pt;'
+                       'margin:4px 0 8px 0;">%s</pre>'
+                       % (theme.FONT_MONO, html.escape("\n".join(code))))
+            code.clear()
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            flush_para()
+            flush_list()
+            if not in_code:
+                in_code = True
+                code.clear()
+            else:
+                in_code = False
+                flush_code()
+            continue
+        if in_code:
+            code.append(line)
+            continue
+        m = re.match(r"^(#{1,4})\s+(.*)$", stripped)
+        if m:
+            flush_para()
+            flush_list()
+            level = min(4, len(m.group(1)) + 1)
+            out.append('<h%d style="margin:8px 0 4px 0;">%s</h%d>'
+                       % (level, _md_inline(m.group(2)), level))
+            continue
+        m = re.match(r"^[-*]\s+(.*)$", stripped)
+        if m:
+            flush_para()
+            if list_tag and list_tag != "ul":
+                flush_list()
+            list_tag = "ul"
+            list_items.append(m.group(1))
+            continue
+        m = re.match(r"^\d+[.)]\s+(.*)$", stripped)
+        if m:
+            flush_para()
+            if list_tag and list_tag != "ol":
+                flush_list()
+            list_tag = "ol"
+            list_items.append(m.group(1))
+            continue
+        if not stripped:
+            flush_para()
+            flush_list()
+            continue
+        flush_list()
+        para.append(line)
+    flush_para()
+    flush_list()
+    if in_code:
+        flush_code()
+    return "".join(out)
+
+
+class _ChatWorker(QThread):
+    delta = pyqtSignal(str)
+    ok = pyqtSignal()
+    fail = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, base_url, api_key, model, messages, system_prompt="",
+                 temperature=0.7, max_tokens=0):
+        super().__init__()
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.messages = list(messages)
+        self.system_prompt = system_prompt or ""
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            msgs = []
+            if self.system_prompt.strip():
+                msgs.append({"role": "system", "content": self.system_prompt.strip()})
+            msgs.extend(self.messages)
+            for chunk in ai_client.iter_chat_stream(
+                    self.base_url, self.api_key, self.model, msgs,
+                    temperature=self.temperature, max_tokens=self.max_tokens,
+                    cancel_event=self._cancel):
+                if self._cancel.is_set():
+                    raise ai_client.AICancelled()
+                if chunk:
+                    self.delta.emit(chunk)
+            if self._cancel.is_set():
+                self.cancelled.emit()
+            else:
+                self.ok.emit()
+        except ai_client.AICancelled:
+            self.cancelled.emit()
+        except ai_client.AIError as e:
+            self.fail.emit(str(e))
+        except Exception as e:
+            self.fail.emit("请求失败：%s" % e)
+
+
+class _ChatInput(QPlainTextEdit):
+    submitted = pyqtSignal()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and \
+                not (e.modifiers() & Qt.ShiftModifier):
+            e.accept()
+            self.submitted.emit()
+            return
+        super().keyPressEvent(e)
+
+
+class AISettingsDialog(theme.DragMixin, QDialog):
+    """模型接入配置：服务预设 / 接口地址 / 模型 / API Key / 系统提示词。"""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self._clear_key = False
+        self.setWindowTitle("AI 模型设置")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint |
+                            Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(500)
+
+        ai = config.get("ai") or {}
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 16, 22, 16)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        bar = QWidget()
+        bar.setFixedSize(3, 16)
+        bar.setStyleSheet("background:%s;" % theme.ACCENT)
+        head.addWidget(bar)
+        title = QLabel("AI 模型设置")
+        title.setStyleSheet("color:%s;font-family:'%s';font-size:11pt;"
+                            "font-weight:600;background:transparent;"
+                            % (theme.TEXT, theme.FONT))
+        head.addWidget(title)
+        head.addStretch()
+        close = QPushButton("✕")
+        close.setFixedSize(26, 24)
+        close.setCursor(Qt.PointingHandCursor)
+        close.setStyleSheet(self._ghost_qss())
+        close.clicked.connect(self.reject)
+        head.addWidget(close)
+        v.addLayout(head)
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.cb_preset = QComboBox()
+        for name, _url, _model in AI_PRESETS:
+            self.cb_preset.addItem(name)
+        self.cb_preset.setStyleSheet(self._input_qss())
+        self.cb_preset.activated.connect(self._apply_preset)
+        form.addRow(self._label("服务预设"), self.cb_preset)
+
+        self.ed_url = QLineEdit(str(ai.get("base_url") or ""))
+        self.ed_url.setPlaceholderText("例如 https://api.deepseek.com/v1")
+        self.ed_url.setStyleSheet(self._input_qss())
+        form.addRow(self._label("接口地址"), self.ed_url)
+
+        self.ed_model = QLineEdit(str(ai.get("model") or ""))
+        self.ed_model.setPlaceholderText("例如 deepseek-chat")
+        self.ed_model.setStyleSheet(self._input_qss())
+        form.addRow(self._label("模型名称"), self.ed_model)
+
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        self.ed_key = QLineEdit()
+        self.ed_key.setEchoMode(QLineEdit.Password)
+        if secret_store.has_api_key():
+            self.ed_key.setPlaceholderText("已保存在 Windows 凭据管理器，留空表示不修改")
+        else:
+            self.ed_key.setPlaceholderText("本地服务（如 Ollama）可留空")
+        self.ed_key.setStyleSheet(self._input_qss())
+        key_row.addWidget(self.ed_key)
+        self.btn_clear_key = QPushButton("清除密钥")
+        self.btn_clear_key.setFixedHeight(28)
+        self.btn_clear_key.setCursor(Qt.PointingHandCursor)
+        self.btn_clear_key.setStyleSheet(self._ghost_qss())
+        self.btn_clear_key.clicked.connect(self._on_clear_key)
+        key_row.addWidget(self.btn_clear_key)
+        form.addRow(self._label("API Key"), key_row)
+
+        self.ed_system = QLineEdit(str(ai.get("system_prompt") or ""))
+        self.ed_system.setPlaceholderText("可选，例如：你是简洁、直接的中文助手")
+        self.ed_system.setStyleSheet(self._input_qss())
+        form.addRow(self._label("系统提示词"), self.ed_system)
+        v.addLayout(form)
+
+        self.lb_tip = QLabel("API Key 会保存到 Windows 凭据管理器，"
+                             "不会写入 config.json，也不会上传到其他服务。")
+        self.lb_tip.setWordWrap(True)
+        self.lb_tip.setStyleSheet("color:%s;font-family:'%s';font-size:8.5pt;"
+                                  "background:transparent;"
+                                  % (theme.TEXT_SEC, theme.FONT))
+        v.addWidget(self.lb_tip)
+
+        self.lb_error = QLabel("")
+        self.lb_error.setWordWrap(True)
+        self.lb_error.setStyleSheet("color:%s;font-size:8.5pt;"
+                                    "background:transparent;" % theme.ACCENT_HOVER)
+        self.lb_error.hide()
+        v.addWidget(self.lb_error)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setFixedHeight(30)
+        btn_cancel.setCursor(Qt.PointingHandCursor)
+        btn_cancel.setStyleSheet(self._ghost_qss())
+        btn_cancel.clicked.connect(self.reject)
+        row.addWidget(btn_cancel)
+        btn_save = QPushButton("保存")
+        btn_save.setFixedHeight(30)
+        btn_save.setCursor(Qt.PointingHandCursor)
+        btn_save.setStyleSheet(
+            "QPushButton{background:%s;color:#fff;border:1px solid %s;"
+            "padding:2px 22px;font-size:9pt;font-family:'%s';}"
+            "QPushButton:hover{background:%s;border-color:%s;}"
+            % (theme.ACCENT, theme.ACCENT, theme.FONT,
+               theme.ACCENT_HOVER, theme.ACCENT_HOVER))
+        btn_save.clicked.connect(self._save)
+        row.addWidget(btn_save)
+        v.addLayout(row)
+
+        self._match_preset(ai.get("base_url") or "", ai.get("model") or "")
+
+    @staticmethod
+    def _label(text):
+        lb = QLabel(text)
+        lb.setStyleSheet("color:%s;font-family:'%s';font-size:9pt;"
+                         "background:transparent;" % (theme.TEXT_SEC, theme.FONT))
+        return lb
+
+    @staticmethod
+    def _input_qss():
+        return ("QLineEdit,QComboBox{background:%s;color:%s;border:1px solid %s;"
+                "padding:4px 8px;font-family:'%s';font-size:9pt;min-height:22px;}"
+                "QLineEdit:focus,QComboBox:focus{border-color:%s;}"
+                "QComboBox QAbstractItemView{background:%s;color:%s;"
+                "selection-background-color:%s;border:1px solid %s;}"
+                % (theme.BG_INPUT, theme.TEXT, theme.BORDER, theme.FONT,
+                   theme.ACCENT, theme.BG_CARD, theme.TEXT, theme.ACCENT,
+                   theme.BORDER))
+
+    @staticmethod
+    def _ghost_qss():
+        return ("QPushButton{background:transparent;color:%s;border:1px solid %s;"
+                "padding:3px 12px;font-family:'%s';font-size:9pt;}"
+                "QPushButton:hover{background:%s;color:%s;border-color:%s;}"
+                % (theme.TEXT, theme.BORDER, theme.FONT, theme.BG_CARD,
+                   theme.TEXT, theme.BORDER_LIGHT))
+
+    def _match_preset(self, base_url, model):
+        for i, (_name, url, mdl) in enumerate(AI_PRESETS):
+            if url and url.rstrip("/") == base_url.rstrip("/") and mdl == model:
+                self.cb_preset.setCurrentIndex(i)
+                return
+        self.cb_preset.setCurrentIndex(len(AI_PRESETS) - 1)
+
+    def _apply_preset(self, idx):
+        _name, url, model = AI_PRESETS[idx]
+        if url:
+            self.ed_url.setText(url)
+            self.ed_model.setText(model)
+
+    def _on_clear_key(self):
+        self._clear_key = True
+        self.ed_key.clear()
+        self.ed_key.setPlaceholderText("保存后将删除已保存的密钥")
+        self.lb_tip.setText("将删除 Windows 凭据管理器中保存的 API Key。")
+
+    def _save(self):
+        base_url = self.ed_url.text().strip()
+        model = self.ed_model.text().strip()
+        if not base_url or not model:
+            self.lb_error.setText("接口地址和模型名称不能为空。")
+            self.lb_error.show()
+            return
+        ai = self.config.get("ai")
+        if not isinstance(ai, dict):
+            ai = {}
+            self.config.set("ai", ai)
+        ai["base_url"] = base_url
+        ai["model"] = model
+        ai["system_prompt"] = self.ed_system.text().strip()
+        key = self.ed_key.text().strip()
+        if key and base_url.lower().startswith("http://"):
+            host = (urlparse(base_url).hostname or "").lower()
+            if host not in ("localhost", "127.0.0.1", "::1"):
+                self.lb_error.setText("远程服务地址请使用 https://，避免 API Key 明文传输。")
+                self.lb_error.show()
+                return
+        if key:
+            if not secret_store.set_api_key(key):
+                self.lb_error.setText("写入 Windows 凭据管理器失败，请稍后重试。")
+                self.lb_error.show()
+                return
+        elif self._clear_key:
+            secret_store.delete_api_key()
+        self.config.save()
+        self.accept()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        theme.draw_panel(p, self.rect())
+
+    def show_center(self, parent=None):
+        self.adjustSize()
+        scr = theme.screen_for(parent.frameGeometry().center()) \
+            if parent is not None else None
+        scr = scr or QApplication.primaryScreen()
+        g = scr.availableGeometry()
+        self.move(g.center().x() - self.width() // 2,
+                  g.center().y() - self.height() // 2)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+class AIChatWindow(theme.DragMixin, QWidget):
+    """独立 AI 对话面板：多轮对话、流式输出、停止、清空、模型设置。"""
+
+    def __init__(self, config, history=None):
+        super().__init__()
+        self.config = config
+        self.messages = [dict(m) for m in (history or [])]
+        self._worker = None
+        self._run_id = 0
+        self._running = False
+        self._dirty = False
+
+        self.setWindowTitle("AI 助手")
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                            Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("aiChat")
+        self.setFixedSize(560, 620)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(9)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        bar = QWidget()
+        bar.setFixedSize(3, 16)
+        bar.setStyleSheet("background:%s;" % theme.ACCENT)
+        head.addWidget(bar)
+        title = QLabel("AI 助手")
+        title.setStyleSheet("color:%s;font-family:'%s';font-size:11pt;"
+                            "font-weight:600;background:transparent;"
+                            % (theme.TEXT, theme.FONT))
+        head.addWidget(title)
+        self.lb_model = QLabel("")
+        self.lb_model.setStyleSheet("color:%s;font-family:'%s';font-size:8.5pt;"
+                                    "background:transparent;"
+                                    % (theme.TEXT_SEC, theme.FONT))
+        head.addWidget(self.lb_model)
+        head.addStretch()
+        self.btn_model = self._small_btn("模型设置", self.open_settings)
+        head.addWidget(self.btn_model)
+        self.btn_clear = self._small_btn("清空", self.clear_chat)
+        head.addWidget(self.btn_clear)
+        close = QPushButton("✕")
+        close.setFixedSize(26, 24)
+        close.setCursor(Qt.PointingHandCursor)
+        close.setStyleSheet(self._ghost_qss())
+        close.clicked.connect(self.hide)
+        head.addWidget(close)
+        v.addLayout(head)
+
+        self.view = QTextBrowser()
+        self.view.setOpenExternalLinks(True)
+        self.view.setStyleSheet(
+            "QTextBrowser{background:%s;color:%s;border:1px solid %s;"
+            "font-family:'%s';font-size:9.5pt;padding:10px;"
+            "selection-background-color:%s;}"
+            % (theme.BG_INPUT, theme.TEXT, theme.BORDER, theme.FONT, theme.ACCENT))
+        v.addWidget(self.view, 1)
+
+        self.input = _ChatInput()
+        self.input.setPlaceholderText("输入消息，Enter 发送，Shift+Enter 换行")
+        self.input.setFixedHeight(74)
+        self.input.setStyleSheet(
+            "QPlainTextEdit{background:%s;color:%s;border:1px solid %s;"
+            "font-family:'%s';font-size:9.5pt;padding:6px;}"
+            "QPlainTextEdit:focus{border-color:%s;}"
+            % (theme.BG_INPUT, theme.TEXT, theme.BORDER, theme.FONT, theme.ACCENT))
+        self.input.submitted.connect(self.send_message)
+        v.addWidget(self.input)
+
+        foot = QHBoxLayout()
+        self.lb_status = QLabel("")
+        self.lb_status.setStyleSheet("color:%s;font-family:'%s';font-size:8.5pt;"
+                                     "background:transparent;"
+                                     % (theme.TEXT_SEC, theme.FONT))
+        self.lb_status.setWordWrap(True)
+        foot.addWidget(self.lb_status, 1)
+        self.btn_action = QPushButton("发送")
+        self.btn_action.setFixedHeight(30)
+        self.btn_action.setMinimumWidth(78)
+        self.btn_action.setCursor(Qt.PointingHandCursor)
+        self.btn_action.setStyleSheet(self._primary_qss())
+        self.btn_action.clicked.connect(self.on_action)
+        foot.addWidget(self.btn_action)
+        v.addLayout(foot)
+
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(80)
+        self._flush_timer.timeout.connect(self._flush)
+        self.refresh_model_label()
+        self._render()
+
+    @staticmethod
+    def _primary_qss():
+        return ("QPushButton{background:%s;color:#fff;border:1px solid %s;"
+                "padding:2px 18px;font-family:'%s';font-size:9.5pt;}"
+                "QPushButton:hover{background:%s;border-color:%s;}"
+                "QPushButton:disabled{background:%s;color:%s;border-color:%s;}"
+                % (theme.ACCENT, theme.ACCENT, theme.FONT, theme.ACCENT_HOVER,
+                   theme.ACCENT_HOVER, theme.BG_CARD, theme.TEXT_SEC, theme.BORDER))
+
+    @staticmethod
+    def _ghost_qss():
+        return ("QPushButton{background:transparent;color:%s;border:1px solid %s;"
+                "padding:2px 10px;font-family:'%s';font-size:8.5pt;}"
+                "QPushButton:hover{background:%s;color:%s;border-color:%s;}"
+                % (theme.TEXT, theme.BORDER, theme.FONT, theme.BG_CARD,
+                   theme.TEXT, theme.BORDER_LIGHT))
+
+    def _small_btn(self, text, slot):
+        b = QPushButton(text)
+        b.setFixedHeight(26)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setStyleSheet(self._ghost_qss())
+        b.clicked.connect(slot)
+        return b
+
+    def refresh_model_label(self):
+        ai = self.config.get("ai") or {}
+        model = str(ai.get("model") or "未配置").strip()
+        self.lb_model.setText("· " + model)
+
+    def open_settings(self):
+        dlg = AISettingsDialog(self.config, self)
+        dlg.show_center(self)
+        dlg.exec_()
+        self.refresh_model_label()
+
+    def on_action(self):
+        if self._running:
+            self.stop_generation()
+        else:
+            self.send_message()
+
+    def send_message(self):
+        if self._running:
+            return
+        text = self.input.toPlainText().strip()
+        if not text:
+            return
+        ai = self.config.get("ai") or {}
+        base_url = str(ai.get("base_url") or "").strip()
+        model = str(ai.get("model") or "").strip()
+        if not base_url or not model:
+            self.lb_status.setText("请先点击「模型设置」配置接口地址与模型名称")
+            return
+
+        key = secret_store.get_api_key()
+        self.messages.append({"role": "user", "content": text})
+        self.messages.append({"role": "assistant", "content": ""})
+        self.input.clear()
+        self._dirty = True
+        self._render()
+
+        self._run_id += 1
+        rid = self._run_id
+        self._running = True
+        self.input.setEnabled(False)
+        self.btn_action.setText("停止")
+        self.btn_action.setEnabled(True)
+        self.lb_status.setText("正在思考…")
+
+        history = [dict(m) for m in self.messages[:-1]]
+        worker = _ChatWorker(
+            base_url, key, model, history,
+            system_prompt=str(ai.get("system_prompt") or ""),
+            temperature=ai.get("temperature", 0.7),
+            max_tokens=ai.get("max_tokens", 0))
+        self._worker = worker
+        worker.delta.connect(lambda chunk, r=rid: self._on_delta(r, chunk))
+        worker.ok.connect(lambda r=rid: self._finish(r))
+        worker.fail.connect(lambda msg, r=rid: self._finish(r, msg))
+        worker.cancelled.connect(lambda r=rid: self._finish(r, "", cancelled=True))
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+        worker.start()
+
+    def stop_generation(self):
+        if self._worker is not None:
+            self._worker.cancel()
+        self.btn_action.setEnabled(False)
+        self.btn_action.setText("停止中…")
+        self.lb_status.setText("正在停止生成…")
+
+    def _on_worker_finished(self, worker):
+        if self._worker is worker:
+            self._worker = None
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    def _on_delta(self, run_id, chunk):
+        if run_id != self._run_id or not self.messages:
+            return
+        if self.messages[-1]["role"] != "assistant":
+            return
+        self.messages[-1]["content"] += chunk
+        self._dirty = True
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+
+    def _flush(self):
+        if self._dirty:
+            self._dirty = False
+            self._render()
+
+    def _finish(self, run_id, err="", cancelled=False):
+        if run_id != self._run_id:
+            return
+        self._flush_timer.stop()
+        self._running = False
+        self._worker = None if self._worker is None else self._worker
+        if err:
+            self.lb_status.setText(err)
+            if self.messages and self.messages[-1]["role"] == "assistant" and \
+                    not self.messages[-1]["content"].strip():
+                self.messages.pop()
+        elif cancelled:
+            self.lb_status.setText("已停止生成")
+        else:
+            self.lb_status.setText("生成完成")
+        self._render()
+        self.input.setEnabled(True)
+        self.btn_action.setText("发送")
+        self.btn_action.setEnabled(True)
+        self.input.setFocus()
+
+    def clear_chat(self):
+        if self._running:
+            self.lb_status.setText("正在生成，请先点击「停止」后再清空")
+            return
+        self.messages.clear()
+        self.lb_status.setText("")
+        self._render()
+
+    def get_messages(self):
+        return [dict(m) for m in self.messages]
+
+    def shutdown(self):
+        self._run_id += 1
+        self._flush_timer.stop()
+        w = self._worker
+        if w is not None and w.isRunning():
+            w.cancel()
+            if not w.wait(2500):
+                try:
+                    w.terminate()
+                    w.wait(1000)
+                except Exception:
+                    pass
+        self._worker = None
+
+    def _render(self):
+        if self.messages:
+            blocks = []
+            for msg in self.messages:
+                role = msg.get("role")
+                content = msg.get("content") or ""
+                who = "你" if role == "user" else "助手"
+                accent = theme.ACCENT if role == "user" else theme.TEXT_SEC
+                if role == "assistant" and not content:
+                    content = "…"
+                blocks.append(
+                    '<div style="margin:2px 0 7px 0;">'
+                    '<span style="color:%s;font-weight:600;">%s</span></div>%s'
+                    % (accent, who, markdown_to_html(content)))
+            body = '<div style="margin:10px 0 4px 0;border-top:1px solid %s;">' \
+                   '</div>' % theme.BORDER
+            content_html = body.join(blocks)
+            scroll = self.view.verticalScrollBar()
+            old = scroll.value()
+            at_bottom = old >= scroll.maximum() - 24
+            self.view.setHtml(
+                "<html><body style=\"color:%s;font-family:'%s';"
+                "font-size:9.5pt;\">%s</body></html>"
+                % (theme.TEXT, theme.FONT, content_html))
+            if at_bottom or self._running:
+                scroll.setValue(scroll.maximum())
+        else:
+            self.view.setHtml(
+                "<html><body style=\"color:%s;font-family:'%s';font-size:9.5pt;\">"
+                "<p style='color:%s;'>你好，我是桌面管家内置的 AI 助手。</p>"
+                "<p style='color:%s;'>点击右上角「模型设置」填写接口地址、"
+                "模型名称和 API Key 后即可开始对话。支持 DeepSeek、OpenAI、"
+                "通义千问、智谱以及本地 Ollama 等 OpenAI 兼容服务。</p>"
+                "<p style='color:%s;font-size:8.5pt;'>提示：对话仅在你与所配置的"
+                "模型服务之间传输，不会上传到桌面管家的任何服务器。</p>"
+                "</body></html>"
+                % (theme.TEXT, theme.FONT, theme.TEXT, theme.TEXT_SEC,
+                   theme.TEXT_SEC))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        theme.draw_panel(p, self.rect())

@@ -24,6 +24,7 @@ from modules.rest_reminder import RestReminder, schedule_shutdown
 from modules.quick_launch import LaunchPanel
 from modules.boxes import BoxManager
 from modules.update_ui import UpdateManager
+from modules.ai_chat import AIChatWindow
 
 
 class SettingsDialog(theme.DragMixin, QDialog):
@@ -490,6 +491,7 @@ class DesktopManagerApp:
         self.shot = ScreenshotTool(config)
         self.rest = RestReminder(config)
         self.editor = EditorWindow(config)
+        self.ai_chat = AIChatWindow(config)
         self.launch_panel = LaunchPanel(config)
         self.boxes = BoxManager(config)
 
@@ -514,6 +516,7 @@ class DesktopManagerApp:
         self._add(m, "全局搜索（应用与文件）", self.popup_search)
         self._add(m, "区域截图", self.take_screenshot)
         self._add(m, "笔记（随手记 / 文本编辑器）", self.open_editor)
+        self._add(m, "AI 助手（与大模型对话）", self.open_ai_chat)
         self._add(m, "快捷启动", self.open_quick_launch)
         m.addSeparator()
 
@@ -667,6 +670,21 @@ class DesktopManagerApp:
             self.launch_panel.show()
         old_lp.deleteLater()
 
+        # 5) AI 助手（保留当前会话内容与窗口位置）
+        old_ai = self.ai_chat
+        ai_vis, ai_geo = old_ai.isVisible(), old_ai.geometry()
+        ai_history = old_ai.get_messages()
+        old_ai.hide()
+        try:
+            old_ai.shutdown()
+        except Exception:
+            pass
+        self.ai_chat = AIChatWindow(config, history=ai_history)
+        if ai_vis:
+            self.ai_chat.setGeometry(ai_geo)
+            self.ai_chat.show()
+        old_ai.deleteLater()
+
         old_dock.deleteLater()
         self.apply_all()
 
@@ -792,6 +810,10 @@ class DesktopManagerApp:
             list(self.boxes.floats.values())
         self.editor.show_panel(anchors, default_width=self.dock.width())
 
+    def open_ai_chat(self):
+        self.ai_chat.show()
+        self.place_child(self.ai_chat)
+
     def open_settings(self):
         dlg = SettingsDialog(self)
         dlg.adjustSize()
@@ -821,6 +843,8 @@ class DesktopManagerApp:
         self.boxes.set_dock_visible(False)
         self._editor_was_visible = self.editor.isVisible()
         self.editor.hide()
+        self._ai_was_visible = self.ai_chat.isVisible()
+        self.ai_chat.hide()
         if self.eye.is_on():
             self.eye.hide()
 
@@ -829,6 +853,8 @@ class DesktopManagerApp:
             self.eye.set_enabled(True)
         if getattr(self, "_editor_was_visible", False):
             self.editor.show()
+        if getattr(self, "_ai_was_visible", False):
+            self.ai_chat.show()
         if self.act_dock.isChecked():
             self.dock.show()
             self.boxes.set_dock_visible(True)
@@ -840,6 +866,10 @@ class DesktopManagerApp:
             pass
         try:
             self.editor._persist()
+        except Exception:
+            pass
+        try:
+            self.ai_chat.shutdown()
         except Exception:
             pass
         # 真正退出（非在线更新）时：把抽屉里的文件还原回桌面，并确保

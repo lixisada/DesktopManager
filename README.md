@@ -14,6 +14,7 @@
 - **快捷启动**：批量添加常用程序、文件或文件夹到启动面板，一键打开。
 - **全局搜索**：支持「全部 / 应用 / 文件」范围切换，实时搜索已安装软件、系统命令、工具条快捷启动项，以及桌面、桌面抽屉、文档、下载、图片和桌面管家记录等位置的文件。
 - **多标签笔记 / 文本编辑器**：支持同时打开、编辑和保存多个记录文件（JSON / HTML / BAT / Markdown / 纯文本），带行号与语法高亮，内容自动保存，重启后恢复标签。
+- **AI 助手**：内置 OpenAI 兼容模型接入（DeepSeek、OpenAI、通义千问、智谱、Ollama 本地等），独立对话面板，支持流式输出、停止生成、清空会话与 Markdown 展示；API Key 通过 Windows 凭据管理器保存，不写入配置文件。
 - **截图工具**：区域框选截图，可复制到剪贴板或保存为文件。
 - **护眼模式**：全屏半透明暖色覆盖层，鼠标可穿透，不影响正常操作。
 - **休息提醒与定时关机**：自定义间隔的休息提醒，到点弹窗提示，并支持定时关机。
@@ -117,10 +118,12 @@ python scripts/release.py --repo lixisada/DesktopManager --notes "本次更新�
 - 所有设置、便签、日志与更新缓存都保存在本机：
   - `%APPDATA%\DesktopManager\`：配置 `config.json`、便签 / 记录、崩溃日志 `error.log`；
   - `%LOCALAPPDATA%\DesktopManager\`：更新缓存与安装 / 更新日志；
+  - Windows 凭据管理器中的 `DesktopManager/AI_API_Key`：仅在你配置 AI 助手时保存 API Key；
   - 桌面 `%USERPROFILE%\Desktop\.desktopmanager_drawers\`：桌面整理后的文件暂存目录（程序正常退出时会还原回桌面）；
 - **网络访问仅用于**：
   1. 检查更新与下载更新包：访问 `api.github.com`、`github.com` 及 GitHub 的下载域名，按 `version.json` 中的 SHA256 校验下载文件；
-  2. 由你主动触发的浏览器打开操作（如快捷启动、搜索结果中的网址）会交给系统默认浏览器处理。
+  2. 使用 AI 助手时，你发送的消息与当前会话上下文会从本机**直接发送给你在「模型设置」中配置的服务地址**（例如 DeepSeek、OpenAI 或本地 Ollama），由该服务商按其隐私政策处理；桌面管家不做中转，也不另存聊天记录（当前会话仅保存在内存中，清空或退出即丢弃）；
+  3. 由你主动触发的浏览器打开操作（如快捷启动、搜索结果中的网址）会交给系统默认浏览器处理。
 - 你可以编辑 `%APPDATA%\DesktopManager\config.json` 中 `update` 下的 `enabled` / `check_on_start` 来关闭在线检查，或直接删除上述本地目录以清除个人数据。
 
 ## 许可证

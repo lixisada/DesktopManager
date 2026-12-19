@@ -10,6 +10,7 @@
 - 新增 MIT `LICENSE` 与本更新说明 `CHANGELOG.md`。
 - 发布流程生成并上传 `SHA256SUMS.txt`，与 `version.json` 一起提供完整校验信息。
 - 在线更新支持文件级增量补丁（`DesktopManager_Patch_*.zip`），补丁不可用时自动回退完整安装包。
+- 新增 AI 助手：OpenAI 兼容模型配置（预设 DeepSeek / OpenAI / 通义千问 / 智谱 / Ollama 本地）、独立对话面板、流式输出、停止生成、清空会话、Markdown 展示；API Key 存入 Windows 凭据管理器，不写入 `config.json`。
 
 ## [2.4.1] - 2026-12-18
 

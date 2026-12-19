@@ -373,6 +373,8 @@ class DesktopDock(theme.DragMixin, QWidget):
         lay.addWidget(self._btn("截图", "区域截图", self.app.take_screenshot))
         lay.addWidget(self._btn("笔记", "随手记 / 文本编辑器（支持 JSON/HTML/BAT/Markdown）",
                                 self.app.open_editor))
+        lay.addWidget(self._btn("AI", "AI 助手：与已配置的大模型对话",
+                                self.app.open_ai_chat))
         self.btn_eye = self._btn("护眼", "护眼模式开关",
                                  lambda: self.app.set_eye(self.btn_eye.isChecked()),
                                  checkable=True,

@@ -33,6 +33,13 @@ DEFAULT_CONFIG = {
         "enabled": False,
         "interval_min": 45,
     },
+    "ai": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "system_prompt": "",
+        "temperature": 0.7,
+        "max_tokens": 2048,
+    },
     "update": {
         "enabled": True,
         "check_on_start": True,
