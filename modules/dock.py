@@ -375,6 +375,8 @@ class DesktopDock(theme.DragMixin, QWidget):
                                 self.app.open_editor))
         lay.addWidget(self._btn("AI", "AI 助手：与已配置的大模型对话",
                                 self.app.open_ai_chat))
+        lay.addWidget(self._btn("邮箱", "邮箱：收件箱 / 查看邮件 / 写邮件",
+                                self.app.open_mail))
         self.btn_eye = self._btn("护眼", "护眼模式开关",
                                  lambda: self.app.set_eye(self.btn_eye.isChecked()),
                                  checkable=True,

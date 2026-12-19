@@ -41,6 +41,11 @@ DEFAULT_CONFIG = {
         "max_tokens": 2048,
         "web_search": True,
     },
+    "mail": {
+        "accounts": [],
+        "active_id": "",
+        "poll_interval_min": 5,
+    },
     "update": {
         "enabled": True,
         "check_on_start": True,

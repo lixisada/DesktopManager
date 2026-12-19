@@ -447,8 +447,9 @@ class AIChatWindow(theme.DragMixin, QWidget):
 
         self.setWindowTitle("AI 助手")
         self.setAcceptDrops(True)
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
-                            Qt.Tool)
+        # 使用独立窗口（而非 Tool），这样会出现在任务栏，可正常最小化和恢复
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint |
+                            Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setObjectName("aiChat")
         self.setFixedSize(560, 620)
@@ -478,9 +479,17 @@ class AIChatWindow(theme.DragMixin, QWidget):
         head.addWidget(self.btn_model)
         self.btn_clear = self._small_btn("清空", self.clear_chat)
         head.addWidget(self.btn_clear)
+        self.btn_min = QPushButton("—")
+        self.btn_min.setFixedSize(26, 24)
+        self.btn_min.setCursor(Qt.PointingHandCursor)
+        self.btn_min.setToolTip("最小化到任务栏")
+        self.btn_min.setStyleSheet(self._ghost_qss())
+        self.btn_min.clicked.connect(self.showMinimized)
+        head.addWidget(self.btn_min)
         close = QPushButton("✕")
         close.setFixedSize(26, 24)
         close.setCursor(Qt.PointingHandCursor)
+        close.setToolTip("关闭窗口（保留当前会话）")
         close.setStyleSheet(self._ghost_qss())
         close.clicked.connect(self.hide)
         head.addWidget(close)

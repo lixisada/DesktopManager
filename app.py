@@ -25,6 +25,7 @@ from modules.quick_launch import LaunchPanel
 from modules.boxes import BoxManager
 from modules.update_ui import UpdateManager
 from modules.ai_chat import AIChatWindow
+from modules.mail_ui import MailWindow
 
 
 class SettingsDialog(theme.DragMixin, QDialog):
@@ -492,6 +493,7 @@ class DesktopManagerApp:
         self.rest = RestReminder(config)
         self.editor = EditorWindow(config)
         self.ai_chat = AIChatWindow(config)
+        self.mail = MailWindow(config, notify=self.notify)
         self.launch_panel = LaunchPanel(config)
         self.boxes = BoxManager(config)
 
@@ -517,6 +519,7 @@ class DesktopManagerApp:
         self._add(m, "区域截图", self.take_screenshot)
         self._add(m, "笔记（随手记 / 文本编辑器）", self.open_editor)
         self._add(m, "AI 助手（与大模型对话）", self.open_ai_chat)
+        self._add(m, "邮箱（收件箱 / 写邮件）", self.open_mail)
         self._add(m, "快捷启动", self.open_quick_launch)
         m.addSeparator()
 
@@ -673,6 +676,7 @@ class DesktopManagerApp:
         # 5) AI 助手（保留当前会话内容与窗口位置）
         old_ai = self.ai_chat
         ai_vis, ai_geo = old_ai.isVisible(), old_ai.geometry()
+        ai_min = old_ai.isMinimized()
         ai_history = old_ai.get_messages()
         old_ai.hide()
         try:
@@ -682,8 +686,31 @@ class DesktopManagerApp:
         self.ai_chat = AIChatWindow(config, history=ai_history)
         if ai_vis:
             self.ai_chat.setGeometry(ai_geo)
-            self.ai_chat.show()
+            if ai_min:
+                self.ai_chat.showMinimized()
+            else:
+                self.ai_chat.show()
         old_ai.deleteLater()
+
+        # 6) 邮箱窗口
+        old_mail = self.mail
+        m_vis = old_mail.isVisible()
+        m_geo = old_mail.geometry()
+        m_min = old_mail.isMinimized()
+        old_mail.hide()
+        try:
+            old_mail.shutdown()
+        except Exception:
+            pass
+        self.mail = MailWindow(config, notify=self.notify)
+        if m_vis:
+            self.mail.setGeometry(m_geo)
+            self.mail._placed = True
+            if m_min:
+                self.mail.showMinimized()
+            else:
+                self.mail.show()
+        old_mail.deleteLater()
 
         old_dock.deleteLater()
         self.apply_all()
@@ -811,8 +838,13 @@ class DesktopManagerApp:
         self.editor.show_panel(anchors, default_width=self.dock.width())
 
     def open_ai_chat(self):
+        if self.ai_chat.isMinimized():
+            self.ai_chat.showNormal()
         self.ai_chat.show()
         self.place_child(self.ai_chat)
+
+    def open_mail(self):
+        self.mail.open_panel()
 
     def open_settings(self):
         dlg = SettingsDialog(self)
@@ -844,7 +876,11 @@ class DesktopManagerApp:
         self._editor_was_visible = self.editor.isVisible()
         self.editor.hide()
         self._ai_was_visible = self.ai_chat.isVisible()
+        self._ai_was_minimized = self.ai_chat.isMinimized()
         self.ai_chat.hide()
+        self._mail_was_visible = self.mail.isVisible()
+        self._mail_was_minimized = self.mail.isMinimized()
+        self.mail.hide()
         if self.eye.is_on():
             self.eye.hide()
 
@@ -854,7 +890,15 @@ class DesktopManagerApp:
         if getattr(self, "_editor_was_visible", False):
             self.editor.show()
         if getattr(self, "_ai_was_visible", False):
-            self.ai_chat.show()
+            if getattr(self, "_ai_was_minimized", False):
+                self.ai_chat.showMinimized()
+            else:
+                self.ai_chat.show()
+        if getattr(self, "_mail_was_visible", False):
+            if getattr(self, "_mail_was_minimized", False):
+                self.mail.showMinimized()
+            else:
+                self.mail.show()
         if self.act_dock.isChecked():
             self.dock.show()
             self.boxes.set_dock_visible(True)
@@ -870,6 +914,10 @@ class DesktopManagerApp:
             pass
         try:
             self.ai_chat.shutdown()
+        except Exception:
+            pass
+        try:
+            self.mail.shutdown()
         except Exception:
             pass
         # 真正退出（非在线更新）时：把抽屉里的文件还原回桌面，并确保
