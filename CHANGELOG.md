@@ -2,6 +2,15 @@
 
 本项目版本变更记录，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [3.1.0] - 2026-12-20
+
+### Added
+
+- 新增阿里云 OSS（成都）国内下载源：更新清单默认从 `DesktopManager/version.json` 读取，安装包与增量补丁优先走 OSS 下载，单个源失败时自动切换备用源并重新校验 SHA256。
+- 版本清单新增 `mirrors` 备用地址字段；OSS 与 GitHub Release 互为主备，OSS 不可用或清单未及时更新时自动回退 GitHub。
+- 发布脚本支持同步上传 OSS（`DesktopManager/<版本号>/` 与顶层 `version.json`），支持 `--no-oss` 与 `--oss-only`；上传 OSS 可通过环境变量 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` 配置。
+- 更新检查在主源版本不高于当前版本时会对比 GitHub 备用源，避免主源清单滞后导致漏更新。
+
 ## [3.0.3] - 2026-12-20
 
 ### Added

@@ -197,6 +197,21 @@ def _pick_exe_asset(assets):
     return cands[0]
 
 
+def _normalize_mirrors(raw):
+    """读取备用下载地址列表（mirrors / fallback_urls / mirror_urls）。"""
+    items = (raw.get("mirrors") or raw.get("fallback_urls")
+             or raw.get("mirror_urls") or [])
+    if isinstance(items, (str, bytes)):
+        items = [items]
+    out = []
+    for item in items or []:
+        url = item.get("url") if isinstance(item, dict) else item
+        url = str(url or "").strip()
+        if url and url not in out:
+            out.append(url)
+    return out
+
+
 def _normalize_asset(raw):
     name = raw.get("name") or raw.get("asset_name") or ""
     sha = (raw.get("sha256") or "").strip().lower()
@@ -206,9 +221,19 @@ def _normalize_asset(raw):
     return {
         "asset_name": name,
         "asset_url": raw.get("url") or raw.get("browser_download_url") or raw.get("download_url") or "",
+        "asset_mirrors": _normalize_mirrors(raw),
         "sha256": sha,
         "size": int(raw.get("size") or raw.get("asset_size") or 0 or 0),
     }
+
+
+def _abs_urls(base, urls):
+    out = []
+    for url in urls or []:
+        full = _join_url(base, str(url or "").strip())
+        if full and full not in out:
+            out.append(full)
+    return out
 
 
 def _normalize_patches(raw, base_url=""):
@@ -224,6 +249,7 @@ def _normalize_patches(raw, base_url=""):
             continue
         info = _normalize_asset(val)
         info["asset_url"] = _join_url(base_url, info["asset_url"])
+        info["asset_mirrors"] = _abs_urls(base_url, info.get("asset_mirrors"))
         info["file_count"] = int(val.get("file_count") or 0)
         info["removed_count"] = int(val.get("removed_count") or 0)
         if info["asset_url"]:
@@ -268,6 +294,7 @@ def normalize_manifest(raw, base_url=""):
             "channel": "beta" if raw.get("prerelease") else "stable",
             "min_supported_version": "",
             "asset_url": info["asset_url"],
+            "asset_mirrors": info.get("asset_mirrors") or [],
             "asset_name": info["asset_name"],
             "sha256": info["sha256"],
             "size": info["size"],
@@ -296,6 +323,8 @@ def normalize_manifest(raw, base_url=""):
         info = _normalize_asset(raw)
     release_page = raw.get("release_page") or raw.get("html_url") or ""
     info["asset_url"] = _join_url(base_url or release_page, info["asset_url"])
+    info["asset_mirrors"] = _abs_urls(base_url or release_page,
+                                      info.get("asset_mirrors"))
     return {
         "version": version,
         "tag": raw.get("tag") or ("v" + version),
@@ -305,6 +334,7 @@ def normalize_manifest(raw, base_url=""):
         "channel": raw.get("channel") or "stable",
         "min_supported_version": raw.get("min_supported_version") or "",
         "asset_url": info["asset_url"],
+        "asset_mirrors": info.get("asset_mirrors") or [],
         "asset_name": info["asset_name"],
         "sha256": info["sha256"],
         "size": info["size"],
@@ -312,22 +342,50 @@ def normalize_manifest(raw, base_url=""):
     }
 
 
-def fetch_manifest(cfg=None):
-    """拉取并规范化最新版本信息；没有可用版本时返回 None。"""
-    src = resolve_source(cfg)
-    if src["manifest_url"]:
-        m = normalize_manifest(_loads(_http_get(src["manifest_url"])),
-                               base_url=src["manifest_url"])
-        if not m.get("release_page"):
-            m["release_page"] = src["manifest_url"]
-        return m
-    if not src["repo"]:
-        raise UpdateError("尚未配置更新源：请设置 config.json 的 update.github_repo "
-                          "或环境变量 DESKTOPMANAGER_UPDATE_REPO（形如 owner/repo）")
-    release = _fetch_release(src["repo"], src["channel"])
+def _manifest_from_repo(repo, channel="stable"):
+    release = _fetch_release(repo, channel)
     if not release:
         return None
     return normalize_manifest(release)
+
+
+def fetch_manifest(cfg=None):
+    """拉取并规范化最新版本信息；没有可用版本时返回 None。
+
+    优先读取默认/配置的清单直链（国内 OSS 源）；直链不可用或版本未更新时，
+    自动回退 GitHub Releases 作为备用源，并取较新的版本。
+    """
+    src = resolve_source(cfg)
+    manifest = None
+    primary_err = None
+    if src["manifest_url"]:
+        try:
+            manifest = normalize_manifest(_loads(_http_get(src["manifest_url"])),
+                                          base_url=src["manifest_url"])
+            manifest["manifest_url"] = src["manifest_url"]
+        except UpdateError as e:
+            primary_err = e
+            log("读取主更新源清单失败，尝试 GitHub 备用源：%s" % e)
+    need_backup = manifest is None or not is_newer(manifest.get("version"))
+    if need_backup and src["repo"]:
+        try:
+            backup = _manifest_from_repo(src["repo"], src["channel"])
+        except UpdateError as e:
+            if manifest is None and primary_err is None:
+                raise
+            log("读取 GitHub 备用源失败：%s" % e)
+            backup = None
+        if backup and (manifest is None or compare_version(
+                backup.get("version"), manifest.get("version")) > 0):
+            manifest = backup
+    if manifest is None:
+        if primary_err is not None:
+            raise primary_err
+        if not src["repo"] and not src["manifest_url"]:
+            raise UpdateError(
+                "尚未配置更新源：请设置 config.json 的 update.github_repo "
+                "或环境变量 DESKTOPMANAGER_UPDATE_REPO（形如 owner/repo）")
+    return manifest
 
 
 def mark_checked(config):
@@ -518,13 +576,93 @@ def _purge_downloads(keep=None):
             pass
 
 
+def _asset_candidates(asset):
+    """返回下载地址候选列表：主地址在前，备用地址在后（去重）。"""
+    out = []
+    for url in [asset.get("asset_url")] + list(asset.get("asset_mirrors") or []):
+        url = str(url or "").strip()
+        if url and url not in out:
+            out.append(url)
+    return out
+
+
+def _download_candidates(candidates, dest, expected, size_hint, progress, cancel,
+                         label, validator=None):
+    """依次尝试多个下载源；单个源失败时自动切换到下一个备用源。"""
+    tmp = dest + ".part"
+    last_err = None
+    for idx, url in enumerate(candidates):
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        log("开始下载%s：%s" % (label, url))
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/octet-stream, */*",
+            })
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
+                                        context=ssl.create_default_context()) as r:
+                total = int(r.headers.get("Content-Length") or size_hint or 0)
+                done = 0
+                with open(tmp, "wb") as f:
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            raise UpdateCancelled()
+                        buf = r.read(CHUNK)
+                        if not buf:
+                            break
+                        f.write(buf)
+                        done += len(buf)
+                        if progress:
+                            progress(done, total)
+            if expected:
+                actual = sha256_file(tmp)
+                if actual != expected:
+                    raise UpdateError(
+                        "%s校验失败（sha256 不一致），已丢弃下载文件" % label)
+            else:
+                log("注意：清单未提供 sha256，跳过完整性校验")
+            if validator is not None:
+                validator(tmp)
+            os.replace(tmp, dest)
+            log("%s下载完成：%s" % (label, dest))
+            return dest
+        except UpdateCancelled:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        except urllib.error.HTTPError as e:
+            last_err = UpdateError("下载%s失败（HTTP %d）" % (label, e.code))
+        except urllib.error.URLError as e:
+            last_err = UpdateError("下载%s失败：%s" % (label, e.reason))
+        except OSError as e:
+            last_err = UpdateError("写入%s失败：%s" % (label, e))
+        except UpdateError as e:
+            last_err = e
+        except Exception as e:
+            last_err = UpdateError("下载%s失败：%s" % (label, e))
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if idx + 1 < len(candidates):
+            log("%s，切换备用下载源重试" % last_err)
+    raise last_err or UpdateError("没有可用的%s下载地址" % label)
+
+
 def download_installer(manifest, progress=None, cancel=None):
-    """下载并校验安装包，返回本地路径。"""
+    """下载并校验安装包（主源失败自动回退备用源），返回本地路径。"""
     version = manifest.get("version") or "unknown"
     name = manifest.get("asset_name") or ("%s_Setup_v%s.exe" % (APP_ID, version))
     name = os.path.basename(name)
     dest = os.path.join(update_dir(), name)
-    expected = (manifest.get("sha256") or "").lower()
+    expected = (manifest.get("sha256") or "").strip().lower()
     _purge_downloads(keep=dest)
 
     # 已完整下载过（例如上次安装被中断）就直接复用
@@ -536,72 +674,22 @@ def download_installer(manifest, progress=None, cancel=None):
         except Exception:
             pass
 
-    url = manifest.get("asset_url") or ""
-    if not url:
+    candidates = _asset_candidates(manifest)
+    if not candidates:
         raise UpdateError("版本清单里没有安装包下载地址")
-    tmp = dest + ".part"
-    if os.path.exists(tmp):
-        os.remove(tmp)
 
-    log("开始下载：%s" % url)
-    req = urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT,
-        "Accept": "application/octet-stream, */*",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
-                                    context=ssl.create_default_context()) as r:
-            total = int(r.headers.get("Content-Length") or manifest.get("size") or 0)
-            done = 0
-            with open(tmp, "wb") as f:
-                while True:
-                    if cancel is not None and cancel.is_set():
-                        raise UpdateCancelled()
-                    buf = r.read(CHUNK)
-                    if not buf:
-                        break
-                    f.write(buf)
-                    done += len(buf)
-                    if progress:
-                        progress(done, total)
-    except UpdateCancelled:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise
-    except urllib.error.HTTPError as e:
-        raise UpdateError("下载安装包失败（HTTP %d）" % e.code)
-    except urllib.error.URLError as e:
-        raise UpdateError("下载安装包失败：%s" % (e.reason,))
-    except OSError as e:
-        raise UpdateError("写入安装包失败：%s" % (e,))
+    def validate(path):
+        with open(path, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise UpdateError("下载到的文件不是有效的 Windows 安装程序")
 
-    if expected:
-        actual = sha256_file(tmp)
-        if actual != expected:
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-            raise UpdateError("安装包校验失败（sha256 不一致），已丢弃下载文件")
-    else:
-        log("注意：清单未提供 sha256，跳过完整性校验")
-
-    with open(tmp, "rb") as f:
-        if f.read(2) != b"MZ":
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-            raise UpdateError("下载到的文件不是有效的 Windows 安装程序")
-    os.replace(tmp, dest)
-    log("下载完成：%s" % dest)
-    return dest
+    return _download_candidates(candidates, dest, expected,
+                                manifest.get("size") or 0, progress, cancel,
+                                "安装包", validate)
 
 
 def download_patch(manifest, patch, progress=None, cancel=None):
-    """下载增量补丁 zip 并校验 sha256，返回本地路径。"""
+    """下载增量补丁 zip 并校验 sha256（支持备用下载源），返回本地路径。"""
     version = patch.get("to_version") or manifest.get("version") or "unknown"
     name = patch.get("asset_name") or ("%s_Patch_v%s.zip" % (APP_ID, version))
     name = os.path.basename(name)
@@ -619,73 +707,23 @@ def download_patch(manifest, patch, progress=None, cancel=None):
         except Exception:
             pass
 
-    url = patch.get("asset_url") or ""
-    if not url:
+    candidates = _asset_candidates(patch)
+    if not candidates:
         raise UpdateError("补丁清单里没有下载地址")
-    tmp = dest + ".part"
-    if os.path.exists(tmp):
-        os.remove(tmp)
 
-    log("开始下载增量补丁：%s" % url)
-    req = urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT,
-        "Accept": "application/octet-stream, */*",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT,
-                                    context=ssl.create_default_context()) as r:
-            total = int(r.headers.get("Content-Length") or patch.get("size") or 0)
-            done = 0
-            with open(tmp, "wb") as f:
-                while True:
-                    if cancel is not None and cancel.is_set():
-                        raise UpdateCancelled()
-                    buf = r.read(CHUNK)
-                    if not buf:
-                        break
-                    f.write(buf)
-                    done += len(buf)
-                    if progress:
-                        progress(done, total)
-    except UpdateCancelled:
+    def validate(path):
         try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise
-    except urllib.error.HTTPError as e:
-        raise UpdateError("下载增量补丁失败（HTTP %d）" % e.code)
-    except urllib.error.URLError as e:
-        raise UpdateError("下载增量补丁失败：%s" % (e.reason,))
-    except OSError as e:
-        raise UpdateError("写入增量补丁失败：%s" % (e,))
+            with zipfile.ZipFile(path) as zf:
+                if "patch.json" not in zf.namelist():
+                    raise UpdateError("增量补丁缺少 patch.json")
+        except UpdateError:
+            raise
+        except Exception as e:
+            raise UpdateError("下载到的文件不是有效的增量补丁：%s" % e)
 
-    actual = sha256_file(tmp)
-    if actual != expected:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise UpdateError("增量补丁校验失败（sha256 不一致），已丢弃下载文件")
-    try:
-        with zipfile.ZipFile(tmp) as zf:
-            if "patch.json" not in zf.namelist():
-                raise UpdateError("增量补丁缺少 patch.json")
-    except UpdateError:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise
-    except Exception as e:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise UpdateError("下载到的文件不是有效的增量补丁：%s" % e)
-    os.replace(tmp, dest)
-    log("增量补丁下载完成：%s" % dest)
-    return dest
+    return _download_candidates(candidates, dest, expected,
+                                patch.get("size") or 0, progress, cancel,
+                                "增量补丁", validate)
 
 
 def prepare_update(manifest, progress=None, cancel=None, target=None):
@@ -784,10 +822,10 @@ def launch_patch(patch_path, target=None):
 
 def manual_download_url(cfg=None):
     src = resolve_source(cfg)
-    if src["manifest_url"]:
-        return src["manifest_url"]
     if src["repo"]:
         return "https://github.com/%s/releases" % src["repo"]
+    if src["manifest_url"]:
+        return src["manifest_url"]
     return ""
 
 

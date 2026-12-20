@@ -21,14 +21,14 @@
 - **休息提醒与定时关机**：自定义间隔的休息提醒，到点弹窗提示，并支持定时关机。
 - **外观与主题**：多套皮肤风格（含 ThinkPad 黑色科技简约等）、跟随系统深浅色、日 / 夜间定时切换；默认直角窗口，可选圆角；界面元素通过同色系明暗区分层级。
 - **系统托盘与开机自启**：常驻系统托盘，支持单实例运行，可一键开启 / 关闭开机自启。
-- **在线更新**：自动或手动检查 GitHub Releases 新版本，优先使用增量补丁；补丁不可用时自动回退下载完整安装包，所有下载都经过 SHA256 校验。
+- **在线更新**：优先从阿里云 OSS 国内源检查更新并下载，OSS 不可用时自动回退 GitHub Releases 备用源；优先使用增量补丁，补丁不可用时回退完整安装包，所有下载都经过 SHA256 校验。
 
 ## 系统要求
 
 - **操作系统**：Windows 10 / Windows 11（64 位）
 - **运行环境**：安装版已内置运行库，**无需安装 Python**
 - **磁盘空间**：安装后约占 82 MB，建议预留 200 MB 以上用于更新缓存与个人数据
-- **网络**：离线可正常使用全部本地功能；检查更新、下载更新包时需要访问 GitHub
+- **网络**：离线可正常使用全部本地功能；检查更新、下载更新包时需要访问阿里云 OSS 国内下载源（备用源为 GitHub）
 
 ## 下载与安装
 
@@ -45,8 +45,8 @@
    certutil -hashfile DesktopManager_Setup_vX.Y.Z.exe SHA256
    ```
 
-3. 双击安装包，按界面提示完成安装。安装程序为当前用户安装，**默认不需要管理员权限**：
-   - 程序目录：`%LOCALAPPDATA%\Programs\DesktopManager`
+3. 双击安装包，确认或点击「浏览…」自定义安装目录后点击「安装」。选择当前用户目录时无需管理员权限；选择 `Program Files` 等受保护目录时会自动请求管理员权限：
+   - 默认程序目录：`%LOCALAPPDATA%\Programs\DesktopManager`
    - 自动创建桌面快捷方式与开始菜单快捷方式
    - 在系统「应用和功能」中登记卸载入口
 4. 升级安装会保留 `%APPDATA%\DesktopManager` 下的个人配置与记录。
@@ -71,10 +71,18 @@ python scripts/release.py --dry-run
 正式发布（需先安装并登录 `gh`，并修改 `utils/version.py` 中的 `APP_VERSION`）：
 
 ```powershell
+# 配置阿里云 OSS RAM 凭据后，发布时会同时上传 OSS 国内源与 GitHub 备用源
+$env:OSS_ACCESS_KEY_ID = "你的 AccessKeyId"
+$env:OSS_ACCESS_KEY_SECRET = "你的 AccessKeySecret"
 python scripts/release.py --repo lixisada/DesktopManager --notes "本次更新说明"
+
+# 仅把 dist/ 中已生成的当前版本产物补传到 OSS（不重新构建、不上传 GitHub）
+python scripts/release.py --version 3.1.0 --oss-only
 ```
 
-发布时会同时生成 / 上传：
+默认 OSS 配置为 `leeagent-desktopmanager-20261220`（`cn-chengdu`），前缀 `DesktopManager/<版本号>/`，清单位于 `DesktopManager/version.json`；可用 `DM_OSS_BUCKET` / `DM_OSS_ENDPOINT` / `DM_OSS_BASE` 覆盖，后续绑定 CDN 自定义域名时只需修改 `DM_OSS_BASE` 与 `utils/version.py` 中的 `DEFAULT_CDN_BASE`。使用 `--no-oss` 可临时跳过 OSS。
+
+发布时会同时生成 / 上传（OSS 与 GitHub Release）：
 
 - `DesktopManager_Setup_vX.Y.Z.exe`：完整安装包
 - `DesktopManager_Patch_vX.Y.Z_from_vA.B.C.zip`：文件级增量补丁（存在可用的历史文件基线时）
@@ -122,7 +130,7 @@ python scripts/release.py --repo lixisada/DesktopManager --notes "本次更新�
   - Windows 凭据管理器中的 `DesktopManager/AI_API_Key`：仅在你配置 AI 助手时保存 API Key；
   - 桌面 `%USERPROFILE%\Desktop\.desktopmanager_drawers\`：桌面整理后的文件暂存目录（程序正常退出时会还原回桌面）；
 - **网络访问仅用于**：
-  1. 检查更新与下载更新包：访问 `api.github.com`、`github.com` 及 GitHub 的下载域名，按 `version.json` 中的 SHA256 校验下载文件；
+  1. 检查更新与下载更新包：优先访问阿里云 OSS 下载源（`*.oss-cn-chengdu.aliyuncs.com`），不可用时回退 `api.github.com`、`github.com` 及 GitHub 下载域名；所有文件按 `version.json` 中的 SHA256 校验；
   2. 使用 AI 助手时，你发送的消息、当前会话上下文以及你主动上传的文件文本会从本机**直接发送给你在「模型设置」中配置的服务地址**（例如 DeepSeek、OpenAI、阿里云百炼或本地 Ollama），由该服务商按其隐私政策处理；桌面管家不做中转，也不另存聊天记录或上传的文件内容（当前会话仅保存在内存中，清空或退出即丢弃）；
   3. 开启 AI 助手「联网」开关时，搜索关键词会发送给 Bing 搜索并访问搜索结果页面以获取参考信息；关闭「联网」后不会发起搜索请求；
   4. 使用邮箱功能时，桌面管家会从本机直接连接你在账户设置中填写的 IMAP / SMTP 服务器收发邮件，邮件只保存在本机内存中，不经过桌面管家的任何服务器；邮箱授权码保存在 Windows 凭据管理器；

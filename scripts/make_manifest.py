@@ -40,8 +40,8 @@ def asset_url_for(repo, tag, asset_name):
 
 def build_manifest(installer_path, version=APP_VERSION, repo="", tag="",
                    notes="", channel="stable", release_page="", asset_url="",
-                   published_at=None, min_supported_version="",
-                   files=None, patches=None):
+                   asset_mirrors=None, published_at=None,
+                   min_supported_version="", files=None, patches=None):
     installer_path = os.path.abspath(installer_path)
     if not os.path.isfile(installer_path):
         raise SystemExit("安装包不存在：%s" % installer_path)
@@ -50,6 +50,19 @@ def build_manifest(installer_path, version=APP_VERSION, repo="", tag="",
     if not release_page and repo:
         release_page = "https://github.com/%s/releases/tag/%s" % (repo, tag)
     url = asset_url or asset_url_for(repo, tag, asset_name)
+    asset = {
+        "name": asset_name,
+        "url": url,
+        "size": os.path.getsize(installer_path),
+        "sha256": sha256_file(installer_path),
+    }
+    mirrors = []
+    for m in asset_mirrors or []:
+        m = str(m or "").strip()
+        if m and m != url and m not in mirrors:
+            mirrors.append(m)
+    if mirrors:
+        asset["mirrors"] = mirrors
     manifest = {
         "app": APP_ID,
         "app_name": APP_NAME,
@@ -61,14 +74,7 @@ def build_manifest(installer_path, version=APP_VERSION, repo="", tag="",
         "release_page": release_page,
         "notes": notes or "",
         "min_supported_version": min_supported_version,
-        "assets": {
-            "windows-x64": {
-                "name": asset_name,
-                "url": url,
-                "size": os.path.getsize(installer_path),
-                "sha256": sha256_file(installer_path),
-            }
-        },
+        "assets": {"windows-x64": asset},
     }
     # 可选字段：供后续版本生成增量补丁（旧客户端会忽略未知字段）
     if files:

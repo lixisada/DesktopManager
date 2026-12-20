@@ -15,7 +15,11 @@
 发布前请先把 utils/version.py 里的 APP_VERSION 改成新版本号。
 """
 import argparse
+import base64
 import datetime
+import email.utils
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,14 +27,18 @@ import shutil
 import ssl
 import subprocess
 import sys
+import time
+import urllib.parse
 import urllib.request
+import urllib.error
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from utils.version import APP_ID, APP_NAME, APP_VERSION, MANIFEST_ASSET_NAME  # noqa: E402
+from utils.version import (APP_ID, APP_NAME, APP_VERSION, DEFAULT_CDN_BASE,  # noqa: E402
+                           MANIFEST_ASSET_NAME)
 from utils.updater import compare_version  # noqa: E402
 
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -48,6 +56,16 @@ PATCHER_NAME = "DesktopManagerPatch"
 PATCH_FORMAT = 1
 # 这些文件不参与增量补丁对比：install_info 由安装器生成，补丁助手自身保持旧版可用
 PATCH_EXCLUDE = {"install_info.json", PATCHER_NAME + ".exe"}
+
+# 国内 OSS 下载源（阿里云 cn-chengdu）。可用环境变量覆盖：
+#   DM_OSS_ENDPOINT / DM_OSS_BUCKET / DM_OSS_PREFIX / DM_OSS_BASE
+#   OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET（或 ALIBABA_CLOUD_ACCESS_KEY_ID/SECRET）
+OSS_BUCKET = os.environ.get("DM_OSS_BUCKET", "leeagent-desktopmanager-20261220").strip()
+OSS_ENDPOINT = os.environ.get("DM_OSS_ENDPOINT", "oss-cn-chengdu.aliyuncs.com").strip()
+OSS_PREFIX = os.environ.get("DM_OSS_PREFIX", "DesktopManager").strip("/")
+OSS_BASE_URL = os.environ.get("DM_OSS_BASE", "").strip().rstrip("/")
+if not OSS_BASE_URL:
+    OSS_BASE_URL = DEFAULT_CDN_BASE.rstrip("/")
 
 VERSION_INFO_TEMPLATE = """# UTF-8
 VSVersionInfo(
@@ -355,11 +373,12 @@ def build_installer(version):
 
 
 def make_manifest_file(installer, version, repo, tag, notes, channel,
-                       files=None, patches=None):
+                       files=None, patches=None, asset_url="", asset_mirrors=None):
     say("步骤 5/5：生成版本清单")
     manifest = manifest_tool.build_manifest(
         installer, version=version, repo=repo, tag=tag, notes=notes,
-        channel=channel, files=files, patches=patches)
+        channel=channel, files=files, patches=patches, asset_url=asset_url,
+        asset_mirrors=asset_mirrors)
     out = manifest_tool.write_manifest(
         manifest, os.path.join(RELEASE_DIR, MANIFEST_ASSET_NAME))
     say("清单：%s" % out)
@@ -368,6 +387,131 @@ def make_manifest_file(installer, version, repo, tag, notes, channel,
         say("警告：清单里的下载地址为空（未指定 --repo / --asset-url），"
             "客户端将无法下载")
     return out, manifest
+
+
+# ---------------------------------------------------------------- 阿里云 OSS
+def oss_asset_url(version, name):
+    return "%s/%s/%s" % (OSS_BASE_URL, version, os.path.basename(name))
+
+
+def github_asset_url(repo, tag, name):
+    if not repo:
+        return ""
+    return "https://github.com/%s/releases/download/%s/%s" % (
+        repo, tag, os.path.basename(name))
+
+
+def oss_credentials():
+    ak = (os.environ.get("OSS_ACCESS_KEY_ID")
+          or os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID") or "").strip()
+    sk = (os.environ.get("OSS_ACCESS_KEY_SECRET")
+          or os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET") or "").strip()
+    return ak, sk
+
+
+def _oss_content_type(path):
+    ext = os.path.splitext(path)[1].lower()
+    return {
+        ".json": "application/json; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+        ".zip": "application/zip",
+        ".exe": "application/octet-stream",
+    }.get(ext, "application/octet-stream")
+
+
+def oss_put_object(key, path, cache_control=""):
+    """用 OSS REST API（HMAC-SHA1 签名）上传单个对象，仅依赖标准库。"""
+    ak, sk = oss_credentials()
+    if not ak or not sk:
+        raise RuntimeError("未配置 OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET")
+    key = key.lstrip("/")
+    endpoint = re.sub(r"^https?://", "", OSS_ENDPOINT).rstrip("/")
+    with open(path, "rb") as f:
+        raw = f.read()
+    content_type = _oss_content_type(path)
+    content_md5 = base64.b64encode(hashlib.md5(raw).digest()).decode("ascii")
+    date = email.utils.formatdate(usegmt=True)
+    string_to_sign = "PUT\n%s\n%s\n%s\n/%s/%s" % (
+        content_md5, content_type, date, OSS_BUCKET, key)
+    signature = base64.b64encode(hmac.new(
+        sk.encode("utf-8"), string_to_sign.encode("utf-8"),
+        hashlib.sha1).digest()).decode("ascii")
+    headers = {
+        "Date": date,
+        "Content-Type": content_type,
+        "Content-MD5": content_md5,
+        "Authorization": "OSS %s:%s" % (ak, signature),
+    }
+    if cache_control:
+        headers["Cache-Control"] = cache_control
+    url = "https://%s.%s/%s" % (OSS_BUCKET, endpoint,
+                                urllib.parse.quote(key, safe="/-_.~"))
+    req = urllib.request.Request(url, data=raw, headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=120,
+                                    context=ssl.create_default_context()) as r:
+            status = getattr(r, "status", None)
+            if status is None:
+                status = r.getcode()
+            if not (200 <= int(status) < 300):
+                raise RuntimeError("OSS 返回 HTTP %s" % status)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError("OSS 上传失败（HTTP %d）：%s" % (e.code, detail))
+    except urllib.error.URLError as e:
+        raise RuntimeError("OSS 上传失败：%s" % (e.reason,))
+
+
+def oss_upload_release(version, asset_paths, manifest_path, checksum_path=""):
+    """把本版本产物上传到 OSS 的 DesktopManager/<version>/，最后刷新版本清单。"""
+    ak, sk = oss_credentials()
+    if not ak or not sk:
+        say("未配置 OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET，跳过 OSS 上传")
+        return False
+    say("上传国内 OSS 源：https://%s.%s/%s" % (OSS_BUCKET, OSS_ENDPOINT, OSS_PREFIX))
+    long_cache = "public, max-age=31536000, immutable"
+    keys = []
+    for path in list(asset_paths) + list([checksum_path]):
+        if not path or not os.path.isfile(path):
+            continue
+        key = "%s/%s/%s" % (OSS_PREFIX, version, os.path.basename(path))
+        keys.append((key, path, long_cache))
+    version_manifest_key = "%s/%s/%s" % (OSS_PREFIX, version, MANIFEST_ASSET_NAME)
+    latest_manifest_key = "%s/%s" % (OSS_PREFIX, MANIFEST_ASSET_NAME)
+    keys.append((version_manifest_key, manifest_path,
+                 "public, max-age=60, must-revalidate"))
+    seen = set()
+    ordered = []
+    for key, path, cc in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append((key, path, cc))
+    # 先上传版本化文件与 version.json，最后刷新顶层最新清单，避免客户端读到半成品
+    ordered.append((latest_manifest_key, manifest_path,
+                    "public, max-age=60, must-revalidate"))
+    for key, path, cc in ordered:
+        size_mb = os.path.getsize(path) / 1024.0 / 1024.0
+        last = None
+        for attempt in range(1, 3):
+            try:
+                oss_put_object(key, path, cache_control=cc)
+                say("OSS 已上传：%s（%.2f MB）" % (key, size_mb))
+                last = None
+                break
+            except Exception as e:
+                last = e
+                if attempt < 2:
+                    say("OSS 上传重试（%s）：%s" % (os.path.basename(path), e))
+                    time.sleep(2)
+        if last is not None:
+            raise last
+    say("OSS 发布完成：%s/version.json" % OSS_BASE_URL)
+    return True
 
 
 def write_checksums(asset_paths):
@@ -430,6 +574,10 @@ def main(argv=None):
                     help="指定生成增量补丁的基准版本（默认自动选择最近的历史基线）")
     ap.add_argument("--no-patch", action="store_true",
                     help="不生成增量补丁，只发布完整安装包")
+    ap.add_argument("--no-oss", action="store_true",
+                    help="不上传阿里云 OSS（仅在 GitHub 发布，清单也不写 OSS 地址）")
+    ap.add_argument("--oss-only", action="store_true",
+                    help="不构建、不发布 GitHub，只把 dist/release 现有产物上传到 OSS")
     args = ap.parse_args(argv)
 
     if args.version != APP_VERSION:
@@ -444,9 +592,28 @@ def main(argv=None):
         with open(args.notes_file, "r", encoding="utf-8") as f:
             notes = f.read()
     repo = args.repo
+    use_oss = not args.no_oss
 
-    say("发布 %s %s（渠道 %s，仓库 %s）"
-        % (APP_NAME, args.version, args.channel, repo or "未指定"))
+    if args.oss_only:
+        installer = os.path.join(DIST, "%s_Setup_v%s.exe" % (APP_ID, args.version))
+        manifest_path = os.path.join(RELEASE_DIR, MANIFEST_ASSET_NAME)
+        checksum_path = os.path.join(RELEASE_DIR, "SHA256SUMS.txt")
+        if not os.path.isfile(installer) or not os.path.isfile(manifest_path):
+            raise SystemExit("缺少已有发布产物：请先完成一次构建与清单生成")
+        assets = [installer, manifest_path]
+        if os.path.isdir(RELEASE_DIR):
+            prefix = "%s_Patch_v%s_from_" % (APP_ID, args.version)
+            for fn in sorted(os.listdir(RELEASE_DIR)):
+                if fn.startswith(prefix) and fn.endswith(".zip"):
+                    assets.append(os.path.join(RELEASE_DIR, fn))
+        if os.path.isfile(checksum_path):
+            assets.append(checksum_path)
+        oss_upload_release(args.version, assets, manifest_path)
+        return 0
+
+    say("发布 %s %s（渠道 %s，仓库 %s，国内源 %s）"
+        % (APP_NAME, args.version, args.channel, repo or "未指定",
+           OSS_BASE_URL if use_oss else "不使用 OSS"))
 
     built_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if args.skip_build:
@@ -478,15 +645,26 @@ def main(argv=None):
                     from_ver, base_files, args.version, args.channel,
                     built_at, repo=repo, tag=tag)
                 if patch_asset:
+                    if use_oss:
+                        gh_url = patch_asset.get("url") or ""
+                        patch_asset["url"] = oss_asset_url(
+                            args.version, patch_asset["name"])
+                        if gh_url and gh_url != patch_asset["url"]:
+                            patch_asset["mirrors"] = [gh_url]
                     patches[from_ver] = patch_asset
             else:
                 say("未找到更早版本的文件基线，跳过增量补丁（仅发布完整安装包）")
     else:
         say("警告：找不到程序目录 %s，跳过文件基线与增量补丁" % APP_DIST)
 
+    installer_name = os.path.basename(installer)
+    gh_installer_url = github_asset_url(repo, tag, installer_name)
+    asset_url = oss_asset_url(args.version, installer_name) if use_oss else ""
+    asset_mirrors = [gh_installer_url] if (use_oss and gh_installer_url) else []
     manifest_path, manifest = make_manifest_file(
         installer, args.version, repo, tag, notes, args.channel,
-        files=app_files, patches=patches)
+        files=app_files, patches=patches, asset_url=asset_url,
+        asset_mirrors=asset_mirrors)
 
     checksum_assets = [installer, manifest_path]
     if patch_path and os.path.isfile(patch_path):
@@ -508,9 +686,22 @@ def main(argv=None):
         say("  校验  ：%s" % checksum_path)
         return 0
 
-    if not repo:
-        raise SystemExit("未指定 --repo（或环境变量 DM_GITHUB_REPO），无法上传")
     assets = list(checksum_assets) + [checksum_path]
+    oss_ok = False
+    if use_oss:
+        oss_assets = [installer]
+        if patch_path and os.path.isfile(patch_path):
+            oss_assets.append(patch_path)
+        oss_assets.append(checksum_path)
+        try:
+            oss_ok = oss_upload_release(args.version, oss_assets, manifest_path)
+        except Exception as e:
+            say("警告：OSS 上传失败，继续发布 GitHub 备用源：%s" % e)
+    if not repo:
+        if oss_ok:
+            say("未指定 --repo，本次仅发布到 OSS")
+            return 0
+        raise SystemExit("未指定 --repo（或环境变量 DM_GITHUB_REPO），无法上传")
     gh_upload(repo, tag, assets,
               "%s %s" % (APP_NAME, args.version), notes, args.notes_file)
     return 0
