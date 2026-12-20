@@ -531,12 +531,22 @@ class Installer:
         if not ok and os.path.isfile(os.path.join(target, MAIN_EXE)):
             # 目标目录的程序还在运行：只关闭该目录的实例后重试
             progress(72, "正在关闭正在运行的桌面管家…")
-            if close_app_in(target):
+            if close_app_in(target) and self._wait_target_unlocked(target):
                 ok, err = self._swap(stage, target, backup)
         if not ok:
             self.log.write("目录交换失败：%s" % err)
+            progress(74, "正在原地覆盖程序文件…")
+            try:
+                if not close_app_in(target) or not self._wait_target_unlocked(target):
+                    raise RuntimeError("桌面管家仍在运行或目标文件被占用")
+                self._replace_tree_in_place(stage, target, backup)
+                ok, err = True, ""
+            except Exception as e2:
+                ok, err = False, "%s；原地覆盖失败：%s" % (err, e2)
+        if not ok:
             shutil.rmtree(stage, ignore_errors=True)
             return self._fail("写入程序目录失败：%s\n请关闭桌面管家或安全软件后重试" % err)
+        shutil.rmtree(stage, ignore_errors=True)
 
         progress(82, "正在创建快捷方式…")
         exe = os.path.join(target, MAIN_EXE)
@@ -706,17 +716,21 @@ class Installer:
             return self._fail("写入安装信息失败：%s" % e, not silent)
 
         progress(82, "正在写入程序文件…")
-        ok, err = self._swap(stage, target, backup)
-        if not ok:
-            self.log.write("目录交换失败：%s" % err)
-            if close_app_in(target):
-                ok, err = self._swap(stage, target, backup)
-        if not ok:
-            self.log.write("增量目录交换失败：%s" % err)
+        if not close_app_in(target) or not self._wait_target_unlocked(target):
             shutil.rmtree(stage, ignore_errors=True)
             return self._fail(
-                "写入程序目录失败：%s\n请关闭桌面管家或安全软件后重试" % err,
+                "桌面管家正在运行或目标文件被占用，请关闭后重试更新", not silent)
+        try:
+            changed_rels = [e["path"] for e in entries] + ["install_info.json"]
+            self._replace_files_in_place(stage, target, backup,
+                                         changed_rels, removed)
+        except Exception as e:
+            self.log.write("增量文件替换失败：%s" % e)
+            shutil.rmtree(stage, ignore_errors=True)
+            return self._fail(
+                "写入程序目录失败：%s\n请关闭桌面管家或安全软件后重试" % e,
                 not silent)
+        shutil.rmtree(stage, ignore_errors=True)
 
         progress(90, "正在创建快捷方式…")
         exe = os.path.join(target, MAIN_EXE)
@@ -765,6 +779,168 @@ class Installer:
             return True, ""
         except Exception as e:
             return False, str(e)
+
+    def _wait_target_unlocked(self, target, timeout=10):
+        """等待主程序文件不再被占用（以能否临时改名作为探测）。"""
+        exe = os.path.join(target, MAIN_EXE)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not os.path.isfile(exe):
+                return True
+            probe = exe + ".dm_lock_probe"
+            try:
+                os.rename(exe, probe)
+                os.rename(probe, exe)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                close_app_in(target, timeout=2)
+                time.sleep(0.3)
+        return False
+
+    def _replace_one_file(self, src, dst, target, retries=12):
+        """复制到目标同目录临时文件后原子替换；占用时短暂重试。"""
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + ".dm_new"
+        shutil.copy2(src, tmp)
+        last = None
+        for attempt in range(retries):
+            try:
+                os.replace(tmp, dst)
+                return
+            except OSError as e:
+                last = e
+                if attempt == retries - 1:
+                    break
+                if attempt % 3 == 2:
+                    close_app_in(target, timeout=2)
+                time.sleep(0.25)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise last
+
+    def _remove_one_file(self, path, retries=8):
+        last = None
+        for attempt in range(retries):
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                return
+            except OSError as e:
+                last = e
+                if attempt == retries - 1:
+                    break
+                time.sleep(0.25)
+        raise last
+
+    def _backup_files(self, target, backup, rels):
+        for rel in rels:
+            src = os.path.join(target, *rel.split("/"))
+            if not os.path.isfile(src):
+                continue
+            dst = os.path.join(backup, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+
+    def _restore_backup(self, target, backup, rels):
+        for rel in rels:
+            src = os.path.join(backup, *rel.split("/"))
+            if not os.path.isfile(src):
+                continue
+            dst = os.path.join(target, *rel.split("/"))
+            try:
+                self._replace_one_file(src, dst, target, retries=6)
+            except Exception as e:
+                self.log.write("回滚文件失败：%s（%s）" % (rel, e))
+
+    def _replace_files_in_place(self, stage, target, backup, changed_rels,
+                                removed_rels):
+        """原地替换变更文件（不重命名目录，规避目录句柄占用）。"""
+        changed = []
+        for rel in list(changed_rels) + list(removed_rels):
+            rel = str(rel).replace("\\", "/").lstrip("/")
+            if rel and rel not in changed:
+                changed.append(rel)
+        existed = {rel for rel in changed
+                   if os.path.isfile(os.path.join(target, *rel.split("/")))}
+        shutil.rmtree(backup, ignore_errors=True)
+        os.makedirs(backup, exist_ok=True)
+        self._backup_files(target, backup, changed)
+        done = []
+        try:
+            for rel in changed_rels:
+                rel = str(rel).replace("\\", "/").lstrip("/")
+                src = os.path.join(stage, *rel.split("/"))
+                if not os.path.isfile(src):
+                    continue
+                dst = os.path.join(target, *rel.split("/"))
+                self._replace_one_file(src, dst, target)
+                done.append(rel)
+            for rel in removed_rels:
+                rel = str(rel).replace("\\", "/").lstrip("/")
+                self._remove_one_file(os.path.join(target, *rel.split("/")))
+                done.append(rel)
+        except Exception:
+            # 回滚：先移除新增文件，再恢复原有备份
+            for rel in done:
+                if rel not in existed:
+                    try:
+                        p = os.path.join(target, *rel.split("/"))
+                        if os.path.isfile(p):
+                            os.remove(p)
+                    except OSError:
+                        pass
+            self._restore_backup(target, backup, changed)
+            raise
+
+    def _replace_tree_in_place(self, stage, target, backup):
+        """用暂存目录原地覆盖完整安装（不重命名整个目录）。"""
+        stage_files = []
+        for root, _dirs, files in os.walk(stage):
+            for fn in files:
+                rel = os.path.relpath(os.path.join(root, fn), stage)
+                stage_files.append(rel.replace("\\", "/"))
+        target_files = []
+        if os.path.isdir(target):
+            for root, _dirs, files in os.walk(target):
+                for fn in files:
+                    rel = os.path.relpath(os.path.join(root, fn), target)
+                    target_files.append(rel.replace("\\", "/"))
+        stage_set = set(stage_files)
+        # install_info.json 由安装流程最后重写，原地覆盖时保留
+        removed = [rel for rel in target_files
+                   if rel not in stage_set and rel != "install_info.json"]
+        changed = [rel for rel in stage_files
+                   if os.path.isfile(os.path.join(target, *rel.split("/")))]
+        all_backup = list(dict.fromkeys(changed + removed))
+        existed = set(changed)
+        shutil.rmtree(backup, ignore_errors=True)
+        os.makedirs(backup, exist_ok=True)
+        self._backup_files(target, backup, all_backup)
+        done = []
+        try:
+            for rel in stage_files:
+                src = os.path.join(stage, *rel.split("/"))
+                dst = os.path.join(target, *rel.split("/"))
+                self._replace_one_file(src, dst, target)
+                done.append(rel)
+            for rel in removed:
+                self._remove_one_file(os.path.join(target, *rel.split("/")))
+                done.append(rel)
+        except Exception:
+            for rel in done:
+                if rel not in existed:
+                    try:
+                        p = os.path.join(target, *rel.split("/"))
+                        if os.path.isfile(p):
+                            os.remove(p)
+                    except OSError:
+                        pass
+            self._restore_backup(target, backup, all_backup)
+            raise
 
     def _fail(self, msg, show_box=True):
         self.log.write("失败：%s" % msg)
