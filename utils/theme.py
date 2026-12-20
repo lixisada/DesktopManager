@@ -29,7 +29,7 @@ RADIUS = "0px"
 FONT = "Microsoft YaHei UI"    # 微软雅黑 UI（与 Windows / 聊天软件界面一致的清晰字体）
 FONT_MONO = "Consolas"
 
-GRID_STEP = 16                  # 网格间距
+GRID_STEP = 64                  # 网格间距（稀疏网格，避免背景杂乱）
 GRID_LINE = "#141414"           # 网格线颜色（极暗）
 
 # ---- 皮肤风格（每种风格均包含深色/浅色两套配色，供日夜间模式切换）----
@@ -532,7 +532,7 @@ def draw_panel(painter, rect, border_color=None):
     painter.setRenderHint(painter.Antialiasing, bool(radius))
     path = _rounded_path(r, radius)
 
-    if style == "grid":  # ThinkPad：工程网格 + 直角硬边
+    if style == "grid":  # ThinkPad：稀疏工程网格 + 直角硬边（保持背景干净）
         painter.fillRect(rect, QColor(BG_PANEL))
         pen = QPen(QColor(GRID_LINE))
         pen.setWidth(1)
@@ -545,40 +545,9 @@ def draw_panel(painter, rect, border_color=None):
         while gy < rect.bottom():
             painter.drawLine(rect.left() + 1, gy, rect.right() - 1, gy)
             gy += GRID_STEP
-        # 工程图主网格（64px 稍亮/稍深，形成主次层次）
-        painter.setPen(QPen(QColor("#d2d7dc" if IS_LIGHT else "#202020"), 1))
-        gx = rect.left() + GRID_STEP * 4
-        while gx < rect.right():
-            painter.drawLine(gx, rect.top() + 1, gx, rect.bottom() - 1)
-            gx += GRID_STEP * 4
-        gy = rect.top() + GRID_STEP * 4
-        while gy < rect.bottom():
-            painter.drawLine(rect.left() + 1, gy, rect.right() - 1, gy)
-            gy += GRID_STEP * 4
-        # 右下角工程斜线区 + 左上/右下直角标记
-        painter.save()
-        painter.setClipRect(rect.adjusted(1, 1, -2, -2))
-        painter.setPen(QPen(QColor(20, 23, 26, 22) if IS_LIGHT else QColor(255, 255, 255, 12), 1))
-        bx = rect.right()
-        by = rect.bottom()
-        for i in range(6):
-            off = 14 + i * 10
-            painter.drawLine(bx - off, by - 4, bx - 4, by - off)
-        painter.setPen(QPen(QColor(ACCENT_HOVER if IS_LIGHT else ACCENT), 1))
-        painter.drawLine(rect.left() + 8, rect.bottom() - 8, rect.left() + 26, rect.bottom() - 8)
-        painter.drawLine(rect.left() + 8, rect.bottom() - 8, rect.left() + 8, rect.bottom() - 26)
-        # 中部注册十字
-        cx, cy = rect.center().x(), rect.center().y()
-        painter.setPen(QPen(QColor(20, 23, 26, 26) if IS_LIGHT else QColor(255, 255, 255, 18), 1))
-        painter.drawLine(cx - 7, cy, cx + 7, cy)
-        painter.drawLine(cx, cy - 7, cx, cy + 7)
-        painter.restore()
         painter.setPen(QPen(QColor(border_color or BORDER), 2))
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(rect.adjusted(1, 1, -2, -2))
-        painter.setPen(QPen(QColor(ACCENT), 3))
-        painter.drawLine(rect.left() + 12, rect.top() + 1,
-                         rect.left() + 56, rect.top() + 1)
         return
 
     if style == "glass":  # Apple：玻璃卡片 + 斜向磨砂高光 + 顶部高光 + 底部内阴影
