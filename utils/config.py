@@ -25,6 +25,8 @@ DEFAULT_CONFIG = {
         "items": [],   # {name, path}
     },
     "dock_features": [],   # 用户自定义添加到工具条的推荐功能 id 列表
+    "dock_auto_hide": False,  # 工具条贴靠屏幕顶端时自动隐藏
+    "dock_locked": False,     # 锁定工具条（固定显示，不自动隐藏）
     "opacity": 1.0,        # 软件整体窗口透明度 0.35 ~ 1.0
     "weather": {
         "city": "",        # 留空则按网络出口自动定位

@@ -6,16 +6,16 @@
 - 窗口可拖动、可缩放、可最大化/还原，内容自动保存到配置，重启后恢复所有标签。
 """
 import os
-from PyQt5.QtCore import (Qt, QRect, QSize, QTimer, QPoint,
+from PyQt5.QtCore import (Qt, QRect, QSize, QTimer, QPoint, QUrl,
                           QRegularExpression, QPointF, QRectF)
 from PyQt5.QtGui import (QPainter, QColor, QFont, QTextFormat,
                          QSyntaxHighlighter, QTextCharFormat,
-                         QKeySequence, QPen)
+                         QKeySequence, QPen, QDesktopServices)
 from PyQt5.QtWidgets import (QWidget, QPlainTextEdit, QLabel, QPushButton,
                              QVBoxLayout, QHBoxLayout, QTextEdit, QMenu,
                              QAction, QFileDialog, QApplication, QSizeGrip,
                              QMessageBox, QListWidget, QListWidgetItem,
-                             QSplitter, QTabBar, QStackedWidget)
+                             QSplitter, QTabBar, QStackedWidget, QInputDialog)
 
 from utils import theme
 
@@ -128,7 +128,7 @@ class CodeEditor(QPlainTextEdit):
         f = QFont(theme.FONT_MONO, 10)
         f.setStyleHint(QFont.Monospace)
         self.setFont(f)
-        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.setStyleSheet(
             "QPlainTextEdit{background:%s;color:%s;border:1px solid %s;"
             "border-radius:%s;"
@@ -562,8 +562,10 @@ class EditorWindow(theme.DragMixin, QWidget):
             "QListWidget::item:selected{background:%s;color:%s;}"
             % (theme.BG_INPUT, theme.BORDER, theme.RADIUS, theme.TEXT,
                theme.TEXT, theme.BG_HOVER, theme.BG_PRESS, theme.TEXT))
-        self.lb_files.setToolTip("双击文件可新建标签打开（已打开的文件会直接切换）")
+        self.lb_files.setToolTip("双击打开文件 · 右键可重命名、删除或打开所在文件夹")
         self.lb_files.itemDoubleClicked.connect(self._open_list_item)
+        self.lb_files.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lb_files.customContextMenuRequested.connect(self._file_list_menu)
         sv.addWidget(self.lb_files, 1)
 
         # 多标签编辑区（标签栏与左侧“记录文件”标题带同高，内容框上下对齐）
@@ -835,6 +837,119 @@ class EditorWindow(theme.DragMixin, QWidget):
         path = item.data(Qt.UserRole)
         if path:
             self._open_path(path)
+
+    def _file_list_menu(self, pos):
+        item = self.lb_files.itemAt(pos)
+        if item is None:
+            return
+        path = item.data(Qt.UserRole)
+        if not path:
+            return
+        m = QMenu(self)
+        a_open = QAction("打开", m)
+        a_open.triggered.connect(lambda: self._open_list_item(item))
+        a_rename = QAction("重命名…", m)
+        a_rename.triggered.connect(lambda: self._rename_list_file(path))
+        a_reveal = QAction("打开所在文件夹", m)
+        a_reveal.triggered.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(os.path.dirname(path))))
+        a_delete = QAction("删除文件…", m)
+        a_delete.triggered.connect(lambda: self._delete_list_file(path))
+        m.addAction(a_open)
+        m.addAction(a_rename)
+        m.addAction(a_reveal)
+        m.addSeparator()
+        m.addAction(a_delete)
+        m.exec_(self.lb_files.viewport().mapToGlobal(pos))
+
+    def _rename_list_file(self, path):
+        old_name = os.path.basename(path)
+        folder = os.path.dirname(path)
+        new_name, ok = QInputDialog.getText(self, "重命名文件", "新文件名：",
+                                            text=old_name)
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == old_name:
+            return
+        if any(ch in new_name for ch in '/\\:*?"<>|'):
+            QMessageBox.warning(self, "名称无效", "文件名不能包含 \\ / : * ? \" < > |")
+            return
+        if not os.path.splitext(new_name)[1] and os.path.splitext(old_name)[1]:
+            new_name += os.path.splitext(old_name)[1]
+        new_path = os.path.join(folder, new_name)
+        if os.path.exists(new_path) and os.path.normcase(
+                os.path.abspath(new_path)) != os.path.normcase(os.path.abspath(path)):
+            QMessageBox.warning(self, "重命名失败", "目标文件已存在：\n%s" % new_name)
+            return
+        try:
+            os.rename(path, new_path)
+        except Exception as e:
+            QMessageBox.warning(self, "重命名失败", str(e))
+            return
+        self._update_doc_paths(path, new_path)
+        self._refresh_file_list()
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start(300)
+
+    def _update_doc_paths(self, old_path, new_path):
+        old_abs = os.path.normcase(os.path.abspath(old_path))
+        new_abs = os.path.abspath(new_path)
+        cur = self._current_doc()
+        for doc in self._docs:
+            if doc.get("path") and os.path.normcase(
+                    os.path.abspath(doc["path"])) == old_abs:
+                doc["path"] = new_abs
+                if doc is cur:
+                    self.path = new_abs
+        if cur is not None:
+            self._update_title()
+        self._sync_tab_titles()
+
+    def _delete_list_file(self, path):
+        name = os.path.basename(path)
+        ret = QMessageBox.question(
+            self, "删除文件",
+            "确定删除「%s」吗？\n删除后无法恢复。" % name,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        try:
+            os.remove(path)
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", str(e))
+            return
+        target = os.path.normcase(os.path.abspath(path))
+        removed = [d for d in self._docs
+                   if d.get("path") and os.path.normcase(
+                       os.path.abspath(d["path"])) == target]
+        for doc in removed:
+            ed = doc["editor"]
+            idx = self.tabs.indexOf(ed)
+            self.tabs.blockSignals(True)
+            if idx >= 0:
+                self.tabs.removeTab(idx)
+            self.tabs.blockSignals(False)
+            try:
+                self._docs.remove(doc)
+            except ValueError:
+                pass
+            ed.setParent(None)
+            ed.deleteLater()
+        if removed:
+            if not self._docs:
+                self._add_doc("", "", "plain")
+            else:
+                self._on_tab_changed(self.tabs.currentIndex())
+            self._sync_tab_titles()
+        self._refresh_file_list()
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start(200)
+
+    def open_external(self, path):
+        """供抽屉右键「用笔记编辑」调用：打开外部文件为标签页。"""
+        self._open_path(path)
 
     def _open_path(self, path):
         path = os.path.abspath(path)

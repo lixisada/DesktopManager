@@ -7,7 +7,7 @@
 
 APP_ID = "DesktopManager"
 APP_NAME = "桌面管家"
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.2.0"
 
 # GitHub 仓库作为备用更新源与发布记录；安装包与清单已同步到国内 OSS。
 # 仓库地址形如 "owner/repo"，留空表示尚未配置。

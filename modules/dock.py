@@ -6,9 +6,10 @@
 """
 import datetime
 import os
-from PyQt5.QtCore import (Qt, QSize, QPoint, QEvent, QTimer,
+import time
+from PyQt5.QtCore import (Qt, QSize, QPoint, QRect, QEvent, QTimer,
                           QPointF, QRectF, QMimeData, QThread, pyqtSignal)
-from PyQt5.QtGui import QPainter, QColor, QPen, QDrag
+from PyQt5.QtGui import QPainter, QColor, QPen, QDrag, QCursor
 from PyQt5.QtWidgets import (QWidget, QLabel, QPushButton, QHBoxLayout,
                              QVBoxLayout, QGridLayout, QMenu, QAction,
                              QToolButton, QApplication, QDialog, QInputDialog)
@@ -395,6 +396,13 @@ class DesktopDock(theme.DragMixin, QWidget):
         self.app = app
         self._alerts = set()
         self._calendar_dlg = None
+        self._auto_hidden = False
+        self._normal_pos = None
+        self._outside_since = None
+        self._suppress_pos_sync = False
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(120)
+        self._auto_timer.timeout.connect(self._poll_auto_hide)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
                             Qt.Tool)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -508,7 +516,7 @@ class DesktopDock(theme.DragMixin, QWidget):
         logo.setFixedSize(24, 24)
         logo.setAlignment(Qt.AlignCenter)
         logo.setPixmap(icons.app_icon().pixmap(22, 22))
-        logo.setToolTip("桌面管家")
+        logo.setToolTip("桌面管家（右键可设置贴顶自动隐藏 / 锁定）")
         logo.setStyleSheet("background:transparent;")
         logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         lay.addWidget(logo)
@@ -1034,17 +1042,19 @@ class DesktopDock(theme.DragMixin, QWidget):
             self._fill_quick()
             self._update_bar_height()
             self.adjustSize()
-            try:
-                pos = theme.clamp_to_screen(self, self.pos())
-                if pos != self.pos():
-                    self.move(pos)
-            except Exception:
-                pass
+            if not self._auto_hidden:
+                try:
+                    pos = theme.clamp_to_screen(self, self.pos())
+                    if pos != self.pos():
+                        self.move(pos)
+                except Exception:
+                    pass
+                try:
+                    self.app.on_dock_moved()
+                except Exception:
+                    pass
             self.sync_toggles()
-            try:
-                self.app.on_dock_moved()
-            except Exception:
-                pass
+            self.sync_auto_hide_config()
 
     def _quick_add_menu(self, anchor=None):
         """添加常用程序：已安装软件 / Windows 自带程序 / 浏览文件。"""
@@ -1088,6 +1098,157 @@ class DesktopDock(theme.DragMixin, QWidget):
             if entries:
                 self.app.add_quick_entries(entries)
 
+    # ---- 贴顶自动隐藏 / 锁定 ----
+    def _auto_hide_cfg(self):
+        return bool(self.app.config.get("dock_auto_hide", False))
+
+    def _dock_locked(self):
+        return bool(self.app.config.get("dock_locked", False))
+
+    def auto_hide_active(self):
+        return self._auto_hide_cfg() and not self._dock_locked()
+
+    def is_auto_hidden(self):
+        return self._auto_hidden
+
+    def normal_pos(self):
+        if self._auto_hidden and self._normal_pos is not None:
+            return QPoint(self._normal_pos)
+        return self.pos()
+
+    def _screen_geom(self):
+        p = self._normal_pos if (self._auto_hidden and self._normal_pos is not None) \
+            else self.pos()
+        scr = theme.screen_for(QPoint(
+            p.x() + self.width() // 2,
+            p.y() + max(1, self.height() // 2)))
+        if scr is None:
+            scr = QApplication.primaryScreen()
+        return scr.availableGeometry() if scr is not None else None
+
+    def _is_at_screen_top(self):
+        g = self._screen_geom()
+        if g is None:
+            return False
+        return abs(self.normal_pos().y() - g.top()) <= 4
+
+    def sync_auto_hide_config(self):
+        if not self.auto_hide_active():
+            self._auto_timer.stop()
+            self._outside_since = None
+            if self._auto_hidden:
+                self.reveal_auto_hide()
+            return
+        # 启用自动隐藏时，若工具条已靠近屏幕顶部则吸附到顶端
+        if not self._auto_hidden and self.isVisible():
+            g = self._screen_geom()
+            if g is not None and 0 < abs(self.y() - g.top()) <= 16:
+                self.move(self.x(), g.top())
+                try:
+                    self.app.on_dock_moved()
+                except Exception:
+                    pass
+        if self.isVisible() and not self._auto_timer.isActive():
+            self._auto_timer.start()
+
+    def reveal_auto_hide(self):
+        if not self._auto_hidden:
+            return
+        target = self._normal_pos if self._normal_pos is not None \
+            else QPoint(self.x(), self.y())
+        self._auto_hidden = False
+        self._normal_pos = None
+        self._outside_since = None
+        self._suppress_pos_sync = True
+        try:
+            self.move(target)
+            self.raise_()
+        finally:
+            self._suppress_pos_sync = False
+
+    def _hide_auto(self):
+        if self._auto_hidden or not self.auto_hide_active():
+            return
+        if not self._is_at_screen_top():
+            return
+        g = self._screen_geom()
+        if g is None:
+            return
+        self._normal_pos = QPoint(self.pos())
+        self._auto_hidden = True
+        self._outside_since = None
+        self._suppress_pos_sync = True
+        try:
+            self.move(self._normal_pos.x(),
+                      g.top() - self.height() + 4)
+        finally:
+            self._suppress_pos_sync = False
+
+    def _poll_auto_hide(self):
+        if not self.auto_hide_active() or not self.isVisible():
+            return
+        if not self._is_at_screen_top():
+            if self._auto_hidden:
+                self.reveal_auto_hide()
+            self._outside_since = None
+            return
+        cursor = QCursor.pos()
+        g = self._screen_geom()
+        if self._auto_hidden:
+            if g is not None:
+                strip = QRect(self.x() - 24, g.top(),
+                              self.width() + 48, 5)
+                if strip.contains(cursor):
+                    self.reveal_auto_hide()
+            return
+        rect = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
+        blocked = (QApplication.activePopupWidget() is not None or
+                   QApplication.activeModalWidget() is not None or
+                   QApplication.mouseButtons() != Qt.NoButton or
+                   getattr(self, "_drag_offset", None) is not None)
+        if blocked or rect.contains(cursor):
+            self._outside_since = None
+            return
+        now = time.monotonic()
+        if self._outside_since is None:
+            self._outside_since = now
+        elif now - self._outside_since >= 0.45:
+            self._hide_auto()
+
+    def enterEvent(self, e):
+        if self._auto_hidden:
+            self.reveal_auto_hide()
+        super().enterEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.auto_hide_active():
+            self._auto_timer.start()
+
+    def hideEvent(self, e):
+        self._auto_timer.stop()
+        self._outside_since = None
+        super().hideEvent(e)
+
+    def contextMenuEvent(self, e):
+        m = QMenu(self)
+        a1 = QAction("贴靠屏幕顶端时自动隐藏", m)
+        a1.setCheckable(True)
+        a1.setChecked(self._auto_hide_cfg())
+        a1.triggered.connect(lambda checked: self.app.set_dock_auto_hide(checked))
+        m.addAction(a1)
+        a2 = QAction("锁定工具条（固定显示）", m)
+        a2.setCheckable(True)
+        a2.setChecked(self._dock_locked())
+        a2.triggered.connect(lambda checked: self.app.set_dock_locked(checked))
+        m.addAction(a2)
+        m.addSeparator()
+        a3 = QAction("设置…", m)
+        a3.triggered.connect(self.app.open_settings)
+        m.addAction(a3)
+        m.exec_(e.globalPos())
+        e.accept()
+
     def show_dock(self):
         self.adjustSize()
         app = QApplication.instance()
@@ -1101,9 +1262,12 @@ class DesktopDock(theme.DragMixin, QWidget):
         self.move(theme.snap_move(self, theme.clamp_to_screen(self, target)))
         self.show()
         self.raise_()
+        self.sync_auto_hide_config()
 
     def moveEvent(self, e):
         super().moveEvent(e)
+        if self._suppress_pos_sync:
+            return
         try:
             self.app.config.data["dock_pos"] = [self.x(), self.y()]
         except Exception:

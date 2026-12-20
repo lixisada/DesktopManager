@@ -16,7 +16,8 @@ from PyQt5.QtWidgets import (QWidget, QLabel, QListWidget, QListWidgetItem,
                              QVBoxLayout, QHBoxLayout, QPushButton, QTabBar,
                              QFileIconProvider, QMenu, QAction, QApplication,
                              QSizeGrip, QTreeWidget, QTreeWidgetItem,
-                             QStackedWidget, QHeaderView, QAbstractItemView)
+                             QStackedWidget, QHeaderView, QAbstractItemView,
+                             QInputDialog, QMessageBox)
 
 from utils import theme, win_api
 import modules.organize as org
@@ -1056,19 +1057,92 @@ class BoxPanel(QWidget):
         self._menu(self.tree.itemAt(pos),
                    self.tree.viewport().mapToGlobal(pos))
 
+    EDITABLE_EXTS = {
+        ".txt", ".md", ".markdown", ".json", ".html", ".htm", ".bat",
+        ".cmd", ".ini", ".cfg", ".log", ".csv", ".xml", ".yml", ".yaml",
+        ".py", ".js", ".css", ".sql", ".sh", ".ps1",
+    }
+
+    def _rename_item(self, path):
+        old_name = os.path.basename(path)
+        folder = os.path.dirname(path)
+        new_name, ok = QInputDialog.getText(self, "重命名", "新名称：",
+                                            text=old_name)
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == old_name:
+            return
+        if any(ch in new_name for ch in '/\\:*?"<>|'):
+            QMessageBox.warning(self, "名称无效",
+                                "名称不能包含 \\ / : * ? \" < > |")
+            return
+        if os.path.isfile(path) and not os.path.splitext(new_name)[1] \
+                and os.path.splitext(old_name)[1]:
+            new_name += os.path.splitext(old_name)[1]
+        dst = os.path.join(folder, new_name)
+        if os.path.exists(dst) and os.path.normcase(
+                os.path.abspath(dst)) != os.path.normcase(os.path.abspath(path)):
+            QMessageBox.warning(self, "重命名失败", "目标已存在：\n%s" % new_name)
+            return
+        try:
+            os.rename(path, dst)
+        except Exception as e:
+            QMessageBox.warning(self, "重命名失败", str(e))
+            return
+        self.manager.refresh()
+
+    def _delete_item(self, path):
+        name = os.path.basename(path)
+        is_dir = os.path.isdir(path)
+        ret = QMessageBox.question(
+            self, "删除", "确定删除%s「%s」吗？\n删除后无法恢复。" %
+            ("文件夹" if is_dir else "文件", name),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        try:
+            if is_dir:
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", str(e))
+            return
+        self.manager.refresh()
+
+    def _edit_in_notes(self, path):
+        app = getattr(self.manager, "app", None)
+        if app is not None and hasattr(app, "edit_file_in_notes"):
+            app.edit_file_in_notes(path)
+        else:
+            win_api.launch(path)
+
     def _menu(self, it, gpos):
         m = QMenu(self)
         path = _item_path(it)
         if path:
             a1 = QAction("打开", m)
             a1.triggered.connect(lambda: win_api.launch(path))
+            m.addAction(a1)
+            if os.path.isfile(path) and os.path.splitext(
+                    path)[1].lower() in self.EDITABLE_EXTS:
+                a_edit = QAction("用笔记编辑…", m)
+                a_edit.triggered.connect(lambda: self._edit_in_notes(path))
+                m.addAction(a_edit)
+            a_rename = QAction("重命名…", m)
+            a_rename.triggered.connect(lambda: self._rename_item(path))
+            a_delete = QAction("删除…", m)
+            a_delete.triggered.connect(lambda: self._delete_item(path))
             a2 = QAction("打开所在文件夹", m)
             a2.triggered.connect(lambda: win_api.launch(os.path.dirname(path)))
             a3 = QAction("移出抽屉（放回桌面）", m)
             a3.triggered.connect(lambda: self._move_out(path))
-            m.addAction(a1)
+            m.addAction(a_rename)
             m.addAction(a2)
+            m.addSeparator()
             m.addAction(a3)
+            m.addAction(a_delete)
             m.addSeparator()
         if self._current:
             a4 = QAction("排序 / 查看方式…", m)
@@ -1081,8 +1155,9 @@ class BoxPanel(QWidget):
 
 
 class BoxManager:
-    def __init__(self, config):
+    def __init__(self, config, app=None):
         self.config = config
+        self.app = app
         self.dock = None
         self._dock_visible = True
         self.floats = {}          # 独立出来的分类窗口 {分类: BoxPanel}

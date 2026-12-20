@@ -291,6 +291,17 @@ class SettingsDialog(theme.DragMixin, QDialog):
         self.cb_autostart.setText("开机自动启动")
         self.cb_autostart.setChecked(win_api.is_autostart())
         gf.addRow(self.cb_autostart)
+        self.cb_dock_auto = theme.make_tick_checkbox()
+        self.cb_dock_auto.setText("工具条在屏幕顶端自动隐藏")
+        self.cb_dock_auto.setToolTip(
+            "工具条贴靠屏幕顶端时，鼠标移开后自动收起；鼠标移到屏幕顶端即可再次显示")
+        self.cb_dock_auto.setChecked(bool(config.get("dock_auto_hide", False)))
+        gf.addRow(self.cb_dock_auto)
+        self.cb_dock_lock = theme.make_tick_checkbox()
+        self.cb_dock_lock.setText("锁定工具条（固定显示，不自动隐藏）")
+        self.cb_dock_lock.setToolTip("勾选后工具条保持显示，暂停自动隐藏")
+        self.cb_dock_lock.setChecked(bool(config.get("dock_locked", False)))
+        gf.addRow(self.cb_dock_lock)
         left.addWidget(ge)
         left.addStretch(1)
         right.addStretch(1)
@@ -447,6 +458,8 @@ class SettingsDialog(theme.DragMixin, QDialog):
         config.data["skin"] = new_skin
         config.data["rounded"] = new_rounded
         config.data["day_night"] = new_dn
+        config.data["dock_auto_hide"] = self.cb_dock_auto.isChecked()
+        config.data["dock_locked"] = self.cb_dock_lock.isChecked()
         config.data["opacity"] = self.sl_win_op.value() / 100.0
         config.save()
         win_api.set_autostart(self.cb_autostart.isChecked(), self.app.exe_path())
@@ -550,7 +563,7 @@ class DesktopManagerApp:
         self.ai_chat.answer_ready.connect(self._on_ai_answer_ready)
         self.mail = self._create_mail_window()
         self.launch_panel = LaunchPanel(config)
-        self.boxes = BoxManager(config)
+        self.boxes = BoxManager(config, app=self)
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(icons.tray_icon())
@@ -561,6 +574,15 @@ class DesktopManagerApp:
         self.act_dock.setChecked(True)
         self.act_dock.triggered.connect(self.toggle_dock)
         m.addAction(self.act_dock)
+
+        self.act_dock_auto = QAction("工具条贴顶自动隐藏", m, checkable=True)
+        self.act_dock_auto.setChecked(bool(config.get("dock_auto_hide", False)))
+        self.act_dock_auto.triggered.connect(self.set_dock_auto_hide)
+        m.addAction(self.act_dock_auto)
+        self.act_dock_lock = QAction("锁定工具条（固定显示）", m, checkable=True)
+        self.act_dock_lock.setChecked(bool(config.get("dock_locked", False)))
+        self.act_dock_lock.triggered.connect(self.set_dock_locked)
+        m.addAction(self.act_dock_lock)
 
         self.act_boxes = QAction("桌面抽屉", m, checkable=True)
         self.act_boxes.setChecked(self.boxes.is_enabled())
@@ -621,6 +643,34 @@ class DesktopManagerApp:
         self.act_rest.setChecked(config.get("rest_reminder", {}).get("enabled", False))
         self.apply_opacity()
         self.dock.sync_toggles()
+        self.sync_dock_actions()
+        try:
+            self.dock.sync_auto_hide_config()
+        except Exception:
+            pass
+
+    def sync_dock_actions(self):
+        if hasattr(self, "act_dock_auto"):
+            self.act_dock_auto.setChecked(bool(config.get("dock_auto_hide", False)))
+        if hasattr(self, "act_dock_lock"):
+            self.act_dock_lock.setChecked(bool(config.get("dock_locked", False)))
+
+    def set_dock_auto_hide(self, on):
+        on = bool(on)
+        self.config.data["dock_auto_hide"] = on
+        if on:
+            self.config.data["dock_locked"] = False
+        self.config.save()
+        self.sync_dock_actions()
+        if getattr(self, "dock", None) is not None:
+            self.dock.sync_auto_hide_config()
+
+    def set_dock_locked(self, on):
+        self.config.data["dock_locked"] = bool(on)
+        self.config.save()
+        self.sync_dock_actions()
+        if getattr(self, "dock", None) is not None:
+            self.dock.sync_auto_hide_config()
 
     def _style_window_opacity(self, w, op=None):
         try:
@@ -673,6 +723,10 @@ class DesktopManagerApp:
 
     # ---- 主界面 ----
     def toggle_dock(self):
+        if self.dock.is_auto_hidden():
+            self.dock.reveal_auto_hide()
+            self.act_dock.setChecked(True)
+            return
         if self.dock.isVisible():
             self.dock.hide()
             self.act_dock.setChecked(False)
@@ -710,6 +764,8 @@ class DesktopManagerApp:
 
         # 1) 重建工具条（保持位置与显示状态）
         old_dock = self.dock
+        if old_dock.is_auto_hidden():
+            old_dock.reveal_auto_hide()
         dock_visible = old_dock.isVisible()
         dock_geo = old_dock.geometry()
         old_dock.hide()
@@ -727,7 +783,7 @@ class DesktopManagerApp:
         boxes_on = old_boxes.is_enabled()
         floats_geos = {cat: f.geometry() for cat, f in old_boxes.floats.items()}
         old_boxes.hide_all()
-        new_boxes = BoxManager(config)
+        new_boxes = BoxManager(config, app=self)
         self.boxes = new_boxes
         new_boxes.set_dock(new_dock)
         if dock_visible:
@@ -828,13 +884,17 @@ class DesktopManagerApp:
         from PyQt5.QtCore import QPoint
         w.adjustSize()
         app = QApplication.instance()
-        scr = theme.screen_for(self.dock.frameGeometry().center()) \
+        dpos = self.dock.normal_pos() if hasattr(self.dock, "normal_pos") \
+            else self.dock.pos()
+        scr = theme.screen_for(QPoint(
+            dpos.x() + self.dock.width() // 2,
+            dpos.y() + self.dock.height() // 2)) \
             if self.dock.isVisible() else None
         scr = scr or app.primaryScreen()
         g = scr.availableGeometry()
         if self.dock.isVisible():
-            dx = self.dock.x() + max(0, (self.dock.width() - w.width()) // 2)
-            target = QPoint(dx, self.dock.y() + self.dock.height() + 8)
+            dx = dpos.x() + max(0, (self.dock.width() - w.width()) // 2)
+            target = QPoint(dx, dpos.y() + self.dock.height() + 8)
         else:
             target = QPoint(g.right() - w.width() - 24, g.top() + 24)
         target = theme.snap_move(w, target)
@@ -944,6 +1004,12 @@ class DesktopManagerApp:
         anchors = [self.boxes.panel, self.dock] + \
             list(self.boxes.floats.values())
         self.editor.show_panel(anchors, default_width=self.dock.width())
+
+    def edit_file_in_notes(self, path):
+        anchors = [self.boxes.panel, self.dock] + \
+            list(self.boxes.floats.values())
+        self.editor.show_panel(anchors, default_width=self.dock.width())
+        self.editor.open_external(path)
 
     def open_ai_chat(self):
         self._mark_feature_alert("ai", False)
