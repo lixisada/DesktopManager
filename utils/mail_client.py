@@ -44,6 +44,12 @@ PRESETS = [
         "hint": "126 邮箱需开启 IMAP/SMTP 并使用客户端授权码",
     },
     {
+        "name": "189 电信邮箱",
+        "imap_host": "imap.189.cn", "imap_port": 993, "imap_ssl": True,
+        "smtp_host": "smtp.189.cn", "smtp_port": 465, "smtp_enc": "ssl",
+        "hint": "189 邮箱需在网页版「设置 → 账户」开启 IMAP/SMTP，并使用客户端授权码登录",
+    },
+    {
         "name": "阿里邮箱",
         "imap_host": "imap.aliyun.com", "imap_port": 993, "imap_ssl": True,
         "smtp_host": "smtp.aliyun.com", "smtp_port": 465, "smtp_enc": "ssl",

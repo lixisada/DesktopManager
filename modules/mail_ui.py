@@ -328,7 +328,10 @@ class MailAccountDialog(theme.DragMixin, QDialog):
                 acc.get("smtp_enc", "ssl"), 0))
             preset = mail_client.preset_by_name(acc.get("preset") or "自定义")
             self.lb_hint.setText(preset.get("hint", ""))
-            self.ed_pwd.setPlaceholderText("已保存（留空表示不修改授权码）")
+            saved = bool(mail_client.get_account_password(acc.get("id") or ""))
+            self.ed_pwd.setPlaceholderText(
+                "已保存（留空表示不修改授权码）" if saved
+                else "请输入邮箱授权码 / 应用专用密码")
         else:
             self.cb_preset.blockSignals(False)
             self._preset_changed()
@@ -415,7 +418,11 @@ class MailAccountDialog(theme.DragMixin, QDialog):
             self.lb_status.setText(err)
             return
         acc, pwd = collected
-        mail_client.set_account_password(acc["id"], pwd)
+        if not mail_client.set_account_password(acc["id"], pwd):
+            self.lb_status.setStyleSheet("color:#d9534f;font-family:'%s';font-size:8.5pt;"
+                                         "background:transparent;" % theme.FONT)
+            self.lb_status.setText("授权码保存失败，请检查系统凭据管理器或权限后重试")
+            return
         mail = self.config.get("mail")
         if not isinstance(mail, dict):
             mail = {}
