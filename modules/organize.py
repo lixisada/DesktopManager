@@ -7,10 +7,15 @@
 自动把抽屉里的文件还原回桌面根目录。
 """
 import os
+import re
 import shutil
 import ctypes
+import subprocess
 
 from utils import win_api
+
+CREATE_NO_WINDOW = 0x08000000
+SHORTCUT_EXTS = (".lnk", ".url")
 
 # 旧版本在桌面上创建的可见归类文件夹名，仅用于自动迁移
 BOX_ROOT_NAME = "桌面格子"
@@ -58,6 +63,180 @@ def unique_path(path):
 def _desktop_root():
     dirs = win_api.get_desktop_dirs()
     return dirs[0] if dirs else os.path.expanduser("~")
+
+
+def _desktop_dirs():
+    dirs = []
+    try:
+        for d in win_api.get_desktop_dirs():
+            if d and os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+    except Exception:
+        pass
+    if not dirs:
+        dirs.append(_desktop_root())
+    return dirs
+
+
+def is_shortcut(path):
+    return os.path.splitext(str(path))[1].lower() in SHORTCUT_EXTS
+
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(a)) == \
+            os.path.normcase(os.path.abspath(b))
+    except Exception:
+        return False
+
+
+def _find_desktop_shortcut(name):
+    """在用户桌面 + 公共桌面中查找同名文件（重装软件常写入公共桌面）。"""
+    for d in _desktop_dirs():
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _overwrite_move(src, dst):
+    """用 src 覆盖 dst 并移除 src（支持跨盘）。"""
+    try:
+        os.replace(src, dst)
+        return True
+    except OSError:
+        pass
+    try:
+        shutil.copy2(src, dst)
+        os.remove(src)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_shortcut_targets(paths):
+    """批量解析 .lnk 的目标与参数（用于识别同一个程序产生的重复快捷方式）。"""
+    paths = [p for p in paths if os.path.isfile(p)]
+    if not paths:
+        return {}
+    lines = ["[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+             "$sh = New-Object -ComObject WScript.Shell"]
+    for p in paths:
+        esc = p.replace("'", "''")
+        lines.append(
+            "try { $s=$sh.CreateShortcut('%s'); "
+            "Write-Output ('%s' + \"`t\" + $s.TargetPath + \"`t\" + "
+            "$s.Arguments) } catch {}" % (esc, esc))
+    try:
+        cp = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-Command", "; ".join(lines)],
+            capture_output=True, timeout=25, creationflags=CREATE_NO_WINDOW)
+        text = cp.stdout.decode("utf-8", "replace")
+    except Exception:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        p = parts[0].strip()
+        target = parts[1].strip()
+        args = parts[2].strip() if len(parts) > 2 else ""
+        if p and target:
+            out[os.path.normcase(os.path.abspath(p))] = (
+                os.path.normcase(os.path.abspath(target)).lower(),
+                args.lower())
+    return out
+
+
+def cleanup_duplicate_shortcuts():
+    """清理历史遗留的重复快捷方式（同名跨桌面目录或 "xxx (1).lnk" 副本）。
+
+    仅当多个快捷方式的目标与参数完全一致时才删除较旧的一份，避免误删。
+    """
+    try:
+        migrate_legacy_root()
+    except Exception:
+        pass
+    groups = []
+    all_lnk = []
+    scan_dirs = list(_desktop_dirs())
+    root = box_root()
+    if os.path.isdir(root):
+        for cat in CAT_NAMES:
+            cd = os.path.join(root, cat)
+            if os.path.isdir(cd):
+                scan_dirs.append(cd)
+    for d in scan_dirs:
+        try:
+            for name in os.listdir(d):
+                if name.lower().endswith(".lnk"):
+                    p = os.path.join(d, name)
+                    if os.path.isfile(p):
+                        all_lnk.append(p)
+        except Exception:
+            pass
+    # 1) 桌面（用户/公共）与抽屉中同名的快捷方式
+    by_name = {}
+    for p in all_lnk:
+        by_name.setdefault(os.path.basename(p).lower(), []).append(p)
+    for items in by_name.values():
+        if len(items) > 1:
+            groups.append(items)
+    # 2) "名称 (1).lnk" 与 "名称.lnk" 同时存在
+    by_lower = {}
+    for p in all_lnk:
+        by_lower.setdefault(os.path.basename(p).lower(), p)
+    suffix_re = re.compile(r"^(.*) \((\d+)\)\.lnk$", re.IGNORECASE)
+    for p in all_lnk:
+        m = suffix_re.match(os.path.basename(p))
+        if not m:
+            continue
+        base_name = (m.group(1) + ".lnk").lower()
+        base = by_lower.get(base_name)
+        if base:
+            groups.append([base, p])
+    if not groups:
+        return 0
+    paths = []
+    for g in groups:
+        for p in g:
+            if p not in paths:
+                paths.append(p)
+    infos = _resolve_shortcut_targets(paths)
+    removed = 0
+    for items in groups:
+        valid = []
+        for p in items:
+            info = infos.get(os.path.normcase(os.path.abspath(p)))
+            if info:
+                valid.append((p, info))
+        if len(valid) < 2:
+            continue
+        sigs = {info for _p, info in valid}
+        if len(sigs) != 1:
+            continue
+        # 保留最新的一份；时间相同时保留不带 (n) 后缀的
+        def _mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0
+        valid.sort(key=lambda pair: (
+            _mtime(pair[0]),
+            " (" not in os.path.splitext(os.path.basename(pair[0]))[0]
+        ), reverse=True)
+        for p, _info in valid[1:]:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed += 1
+            except Exception:
+                pass
+    if removed:
+        _refresh_desktop()
+    return removed
 
 
 def box_root():
@@ -249,7 +428,21 @@ def organize_now():
             failed += len(items)
             continue
         for src in items:
-            dst = unique_path(os.path.join(cd, os.path.basename(src)))
+            name = os.path.basename(src)
+            dst = os.path.join(cd, name)
+            if os.path.exists(dst) and is_shortcut(src) and is_shortcut(dst):
+                # 重装/升级软件后同名快捷方式：保留较新的一份，不生成 "(1)" 副本
+                try:
+                    if os.path.getmtime(src) >= os.path.getmtime(dst):
+                        if _overwrite_move(src, dst):
+                            moved += 1
+                    else:
+                        os.remove(src)
+                        moved += 1
+                    continue
+                except Exception:
+                    pass
+            dst = unique_path(dst)
             try:
                 shutil.move(src, dst)
                 moved += 1
@@ -274,6 +467,19 @@ def restore_to_desktop():
             continue
         for name in os.listdir(cd):
             src = os.path.join(cd, name)
+            if is_shortcut(src):
+                existing = _find_desktop_shortcut(name)
+                if existing:
+                    # 桌面（含公共桌面）已有同名快捷方式：保留较新的，避免还原出两个图标
+                    try:
+                        if os.path.getmtime(src) > os.path.getmtime(existing) + 1:
+                            if _overwrite_move(src, existing):
+                                restored += 1
+                        else:
+                            os.remove(src)
+                    except Exception:
+                        pass
+                    continue
             dst = unique_path(os.path.join(desktop, name))
             try:
                 shutil.move(src, dst)

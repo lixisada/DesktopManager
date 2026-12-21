@@ -4,10 +4,11 @@ import html
 import os
 import re
 import threading
+import time
 from urllib.parse import urlparse
 
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
-from PyQt5.QtGui import QPainter
+from PyQt5.QtGui import QPainter, QTextCursor
 from PyQt5.QtWidgets import (QApplication, QWidget, QDialog, QLabel, QPushButton,
                              QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox,
                              QLineEdit, QTextBrowser, QPlainTextEdit,
@@ -446,6 +447,8 @@ class AIChatWindow(theme.DragMixin, QWidget):
         self._running = False
         self._dirty = False
         self._attachments = []
+        self._html_cache = {}
+        self._flush_interval = 80
 
         self.setWindowTitle("AI 助手")
         self.setAcceptDrops(True)
@@ -751,7 +754,8 @@ class AIChatWindow(theme.DragMixin, QWidget):
         self.messages.append({"role": "assistant", "content": ""})
         self.input.clear()
         self._dirty = True
-        self._render()
+        self._flush_interval = 80
+        self._render(stuck=True)
 
         self._run_id += 1
         rid = self._run_id
@@ -806,15 +810,21 @@ class AIChatWindow(theme.DragMixin, QWidget):
             return
         if self.messages[-1]["role"] != "assistant":
             return
+        if not isinstance(chunk, str):
+            chunk = str(chunk)
         self.messages[-1]["content"] += chunk
         self._dirty = True
         if not self._flush_timer.isActive():
-            self._flush_timer.start()
+            self._flush_timer.start(self._flush_interval)
 
     def _flush(self):
         if self._dirty:
             self._dirty = False
+            t0 = time.monotonic()
             self._render()
+            cost = time.monotonic() - t0
+            # 长回答时动态降低刷新频率，避免完整重排阻塞界面
+            self._flush_interval = int(max(80, min(600, cost * 1000 * 3)))
 
     def _finish(self, run_id, err="", cancelled=False):
         if run_id != self._run_id:
@@ -822,22 +832,32 @@ class AIChatWindow(theme.DragMixin, QWidget):
         self._flush_timer.stop()
         self._running = False
         self._worker = None if self._worker is None else self._worker
+        last = self.messages[-1] if self.messages and \
+            self.messages[-1].get("role") == "assistant" else None
         if err:
             self.lb_status.setText(err)
-            if self.messages and self.messages[-1]["role"] == "assistant" and \
-                    not self.messages[-1]["content"].strip():
-                self.messages.pop()
+            msg = "请求失败：%s" % err
+            if last is not None:
+                content = (last.get("content") or "").strip()
+                last["content"] = (content + "\n\n> 生成中断：%s" % err) \
+                    if content else msg
+            else:
+                self.messages.append({"role": "assistant", "content": msg})
         elif cancelled:
             self.lb_status.setText("已停止生成")
+            if last is not None and not (last.get("content") or "").strip():
+                last["content"] = "（已停止生成）"
         else:
             self.lb_status.setText("生成完成")
-            has_text = bool(self.messages and
-                            self.messages[-1]["role"] == "assistant" and
-                            (self.messages[-1].get("content") or "").strip())
+            has_text = bool(last and (last.get("content") or "").strip())
             if has_text and (not self.isVisible() or self.isMinimized() or
                              not self.isActiveWindow()):
                 self.answer_ready.emit()
-        self._render()
+            elif not has_text and last is not None:
+                self.lb_status.setText("模型未返回文本内容")
+                last["content"] = ("（模型未返回文本内容，可能是输出被长度限制、"
+                                   "思考内容为空或接口不支持流式返回）")
+        self._render(stuck=True)
         self.input.setEnabled(True)
         self.btn_attach.setEnabled(True)
         self.btn_action.setText("发送")
@@ -849,6 +869,7 @@ class AIChatWindow(theme.DragMixin, QWidget):
             self.lb_status.setText("正在生成，请先点击「停止」后再清空")
             return
         self.messages.clear()
+        self._html_cache.clear()
         self._attachments.clear()
         self._update_attach_bar()
         self.lb_status.setText("")
@@ -871,7 +892,20 @@ class AIChatWindow(theme.DragMixin, QWidget):
                     pass
         self._worker = None
 
-    def _render(self):
+    def _scroll_to_bottom(self):
+        """setHtml 后滚动条范围可能尚未完成排版，延后多次滚动确保停在最新回答。"""
+        def go():
+            try:
+                sb = self.view.verticalScrollBar()
+                self.view.moveCursor(QTextCursor.End)
+                sb.setValue(sb.maximum())
+            except Exception:
+                pass
+        go()
+        QTimer.singleShot(0, go)
+        QTimer.singleShot(80, go)
+
+    def _render(self, stuck=False):
         if self.messages:
             blocks = []
             for msg in self.messages:
@@ -883,22 +917,29 @@ class AIChatWindow(theme.DragMixin, QWidget):
                 accent = theme.ACCENT if role == "user" else theme.TEXT_SEC
                 if role == "assistant" and not content:
                     content = "…"
+                key = id(msg)
+                cached = self._html_cache.get(key)
+                if cached is not None and cached[0] == content:
+                    body_html = cached[1]
+                else:
+                    body_html = markdown_to_html(content)
+                    self._html_cache[key] = (content, body_html)
                 blocks.append(
                     '<div style="margin:2px 0 7px 0;">'
                     '<span style="color:%s;font-weight:600;">%s</span></div>%s'
-                    % (accent, who, markdown_to_html(content)))
+                    % (accent, who, body_html))
             body = '<div style="margin:10px 0 4px 0;border-top:1px solid %s;">' \
                    '</div>' % theme.BORDER
             content_html = body.join(blocks)
             scroll = self.view.verticalScrollBar()
             old = scroll.value()
-            at_bottom = old >= scroll.maximum() - 24
+            at_bottom = stuck or self._running or old >= scroll.maximum() - 24
             self.view.setHtml(
                 "<html><body style=\"color:%s;font-family:'%s';"
                 "font-size:9.5pt;\">%s</body></html>"
                 % (theme.TEXT, theme.FONT, content_html))
-            if at_bottom or self._running:
-                scroll.setValue(scroll.maximum())
+            if at_bottom:
+                self._scroll_to_bottom()
         else:
             self.view.setHtml(
                 "<html><body style=\"color:%s;font-family:'%s';font-size:9.5pt;\">"

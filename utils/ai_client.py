@@ -10,7 +10,7 @@ import ssl
 import urllib.error
 import urllib.request
 
-HTTP_TIMEOUT = 25
+HTTP_TIMEOUT = 60
 
 
 class AIError(Exception):
@@ -31,6 +31,30 @@ def normalize_endpoint(base_url):
     if base.lower().endswith("/chat/completions"):
         return base
     return base + "/chat/completions"
+
+
+def _extract_text(value):
+    """兼容 content 为字符串、数组或对象的情况，统一提取为纯文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if txt is None:
+                    txt = item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    if isinstance(value, dict):
+        txt = value.get("text")
+        if txt is None:
+            txt = value.get("content")
+        return txt if isinstance(txt, str) else ""
+    return ""
 
 
 def _error_detail(raw):
@@ -127,11 +151,15 @@ def iter_chat_stream(base_url, api_key, model, messages,
             choices = data.get("choices") or [] if isinstance(data, dict) else []
             if choices:
                 msg = choices[0].get("message") or {}
-                txt = msg.get("content") or ""
+                txt = (_extract_text(msg.get("content"))
+                       or _extract_text(msg.get("reasoning_content"))
+                       or _extract_text(msg.get("reasoning")))
                 if txt:
                     yield txt
             return
 
+        got_content = False
+        reasoning_parts = []
         for raw_line in resp:
             if cancel_event is not None and cancel_event.is_set():
                 raise AICancelled()
@@ -153,9 +181,19 @@ def iter_chat_stream(base_url, api_key, model, messages,
                 raise AIError("模型服务返回错误：%s" % msg)
             for ch in (obj.get("choices") or [] if isinstance(obj, dict) else []):
                 delta = ch.get("delta") or {}
-                txt = delta.get("content")
+                txt = _extract_text(delta.get("content"))
                 if txt:
+                    got_content = True
                     yield txt
+                else:
+                    rtxt = (_extract_text(delta.get("reasoning_content"))
+                            or _extract_text(delta.get("reasoning")))
+                    if rtxt:
+                        reasoning_parts.append(rtxt)
+        # 部分推理模型只返回 reasoning_content（或输出受长度限制没有 content）：
+        # 若最终没有任何正式回答，则把思考/推理内容作为回答兜底展示，避免界面空白
+        if not got_content and reasoning_parts:
+            yield "".join(reasoning_parts)
     except AICancelled:
         raise
     except AIError:

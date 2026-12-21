@@ -564,6 +564,11 @@ class DesktopManagerApp:
         self.mail = self._create_mail_window()
         self.launch_panel = LaunchPanel(config)
         self.boxes = BoxManager(config, app=self)
+        try:
+            from modules.organize import cleanup_duplicate_shortcuts
+            cleanup_duplicate_shortcuts()
+        except Exception:
+            pass
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(icons.tray_icon())
